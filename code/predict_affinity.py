@@ -24,6 +24,7 @@
 import os
 import sys
 import argparse
+from pathlib import Path
 import numpy as np
 import torch
 
@@ -31,12 +32,7 @@ sys.path.append(os.path.abspath(os.path.dirname(__file__)))
 
 from affinity_finetuner import Boltz2AffinityFinetune
 
-# 默认权重路径（可被 --model_checkpoint / --boltz_checkpoint 覆盖）
-DEFAULT_MODEL_CHECKPOINT = os.path.join(
-    os.path.dirname(os.path.abspath(__file__)),
-    "affinity_finetuned_pairdecomp",
-    "best-epoch=86-val_epoch_mean_loss=0.7171.ckpt",
-)
+# Allow a local Boltz2 checkpoint to be supplied via environment or CLI.
 DEFAULT_BOLTZ_CHECKPOINT = os.environ.get("BOLTZ2_CHECKPOINT")
 
 # 6 类 → log_IC50 中心值（用于估算 DC50）
@@ -65,7 +61,7 @@ MERGED_3CLASS = {
 }
 
 
-def load_npz_as_batch(npz_path: str, device: str = "cpu") -> dict:
+def load_npz_as_batch(npz_path: str, device: str = "cpu", primary_target: str = None) -> dict:
     """将单个 npz 文件加载为模型可接受的 batch 格式。"""
     data = np.load(npz_path, allow_pickle=True)
 
@@ -140,6 +136,15 @@ def load_npz_as_batch(npz_path: str, device: str = "cpu") -> dict:
         "iptm": iptm.unsqueeze(0).to(device),
         "target_affinity": torch.tensor([0.0], device=device),
     }
+    from modules.pl_contact_index import contact_index_path, contact_pairs
+    if contact_index_path() is not None:
+        if not primary_target:
+            raise ValueError("primary_target is required with PL_CONTACT_INDEX")
+        sample_id = Path(npz_path).stem.removeprefix("embeddings_")
+        pair_indices, pair_masks = contact_pairs(
+            sample_id, primary_target, mol_type, s_inputs.shape[0])
+        batch["pl_contact_indices"] = pair_indices.unsqueeze(0).to(device)
+        batch["pl_contact_masks"] = pair_masks.unsqueeze(0).to(device)
     return batch
 
 
@@ -175,7 +180,7 @@ def log_ic50_to_dc50(log_ic50: float) -> str:
 
 def predict(npz_file: str, model_checkpoint: str, boltz_checkpoint: str,
             output_dir: str = None, threshold_file: str = None,
-            use_per_fold_thresholds: bool = False):
+            use_per_fold_thresholds: bool = False, primary_target: str = None):
     device = "cuda" if torch.cuda.is_available() else "cpu"
     print(f"[INFO] 设备: {device}")
 
@@ -236,7 +241,7 @@ def predict(npz_file: str, model_checkpoint: str, boltz_checkpoint: str,
 
     # ---- 加载数据并预测 ----
     print(f"\n[INFO] 加载 npz: {npz_file}")
-    batch = load_npz_as_batch(npz_file, device=device)
+    batch = load_npz_as_batch(npz_file, device=device, primary_target=primary_target)
 
     with torch.no_grad():
         out = model.forward_with_precomputed(batch)
@@ -329,16 +334,18 @@ def predict(npz_file: str, model_checkpoint: str, boltz_checkpoint: str,
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="单样本亲和力预测")
     parser.add_argument("--npz_file", required=True, help="pairformer 输出的 npz 文件路径")
-    parser.add_argument("--model_checkpoint", default=DEFAULT_MODEL_CHECKPOINT,
-                        help=f"训练好的模型 checkpoint 路径 (默认: {DEFAULT_MODEL_CHECKPOINT})")
+    parser.add_argument("--model_checkpoint", required=True,
+                        help="训练好的模型 checkpoint 路径")
     parser.add_argument("--boltz_checkpoint", default=DEFAULT_BOLTZ_CHECKPOINT,
-                        help=f"Boltz2 基础模型 checkpoint 路径 (默认: {DEFAULT_BOLTZ_CHECKPOINT})")
+                        required=DEFAULT_BOLTZ_CHECKPOINT is None,
+                        help="Boltz2 基础模型 checkpoint 路径（也可通过 BOLTZ2_CHECKPOINT 设置）")
     parser.add_argument("--output_dir", type=str, default=None, help="结果输出目录 (默认: npz 同目录)")
     parser.add_argument("--threshold_file", type=str, default=None,
                         help=f"6 类阈值 .npy 文件路径。默认依次找 V2 ({DEFAULT_V2_THRESHOLD_FILE}) "
                              f"→ per-fold optimized → 模型学习阈值。")
     parser.add_argument("--use_per_fold_thresholds", action="store_true",
                         help="跳过 V2 默认，强制使用 model_checkpoint 同目录下的 optimized_thresholds.npy。")
+    parser.add_argument("--primary_target", help="启用界面 PL 汇聚时用于查找接触索引")
 
     args = parser.parse_args()
     predict(**vars(args))

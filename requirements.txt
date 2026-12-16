@@ -1,0 +1,10 @@
+# Python 3.12, CUDA build of PyTorch
+torch>=2.0
+pytorch-lightning>=2.0
+numpy
+pandas
+scikit-learn
+scipy
+rdkit
+pyyaml
+omegaconf

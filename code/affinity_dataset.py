@@ -4,7 +4,10 @@ import numpy as np
 import torch
 from torch.utils.data import Dataset
 import csv
+import os
 import re
+import json
+from modules.pl_contact_index import contact_index_path, contact_pairs
 
 # ===== 标签映射常量 =====
 # dc50_level (0-5) -> log_ic50 值
@@ -22,6 +25,101 @@ CLASS_DESCRIPTIONS = {
     4: "1-10nM",
     5: "<1nM (最高活性)",
 }
+
+# ===== 富化学表征（方向1 特征增强实验 arm_z2d_pre_rich）=====
+# 在 Morgan 2048 基础上追加：MACCS 结构键 + 理化描述符（训练集 z-score 标准化）。
+# 设计动机：Morgan 只编码环环境/子结构存在性，缺少数值理化量（logP、极性表面积、
+# 可旋转键、HBD/HBA、芳香环计数、部分电荷等），后者是分子胶降解活性的强先验。
+MORGAN_FP_SIZE = 2048
+MACCS_N_BITS = 166  # MACCS keys 位 1..166（位 0 为占位恒 0，丢弃）
+
+RICH_PHYSCHEM_DESCRIPTORS = [
+    "MolWt", "HeavyAtomMolWt", "MolLogP", "MolMR", "TPSA",
+    "NumHDonors", "NumHAcceptors", "NumRotatableBonds", "NumHeteroatoms",
+    "NumAromaticRings", "NumAliphaticRings", "NumSaturatedRings", "RingCount",
+    "FractionCSP3", "NumAtomStereoCenters", "HeavyAtomCount",
+    "NumAromaticCarbocycles", "NumAromaticHeterocycles", "NumHeterocycles",
+    "LabuteASA", "NumValenceElectrons",
+    "MaxAbsPartialCharge", "MaxPartialCharge", "MinPartialCharge",
+    "FpDensityMorgan1", "FpDensityMorgan2", "FpDensityMorgan3",
+    "fr_Ar_N", "fr_C_O", "fr_amide", "fr_halogen", "fr_Imine",
+    "fr_N_O", "fr_Ar_COO",
+]
+N_PHYSCHEM = len(RICH_PHYSCHEM_DESCRIPTORS)
+
+
+def rich_fp_dim() -> int:
+    """富化学表征总维度 = Morgan + MACCS + 理化描述符。"""
+    return MORGAN_FP_SIZE + MACCS_N_BITS + N_PHYSCHEM
+
+
+def compute_maccs_vector(mol) -> np.ndarray:
+    """MACCS 结构键 166 维（0/1）。"""
+    from rdkit.Chem import MACCSkeys
+    fp = MACCSkeys.GenMACCSKeys(mol)
+    arr = np.zeros((MACCS_N_BITS,), dtype=np.float32)
+    for b in fp.GetOnBits():
+        if 1 <= b <= MACCS_N_BITS:
+            arr[b - 1] = 1.0
+    return arr
+
+
+def compute_physchem_vector(mol) -> np.ndarray:
+    """理化描述符原始值（未标准化，NaN/异常 -> 0）。"""
+    from rdkit.Chem import Descriptors
+    vals = np.zeros((N_PHYSCHEM,), dtype=np.float32)
+    for i, name in enumerate(RICH_PHYSCHEM_DESCRIPTORS):
+        try:
+            v = float(getattr(Descriptors, name)(mol))
+            if not np.isfinite(v):
+                v = 0.0
+            vals[i] = v
+        except Exception:
+            vals[i] = 0.0
+    return vals
+
+
+def compute_morgan_from_smiles(smiles: str, fp_size: int = MORGAN_FP_SIZE) -> np.ndarray:
+    """模块级 Morgan 指纹（与数据集 _morgan_from_smiles 同口径，供评估脚本复用）。"""
+    from rdkit import Chem
+    from rdkit.Chem import AllChem
+    if not smiles or not smiles.strip():
+        return np.zeros((fp_size,), dtype=np.float32)
+    try:
+        generator = AllChem.GetMorganGenerator(radius=2, fpSize=fp_size, includeChirality=True)
+        mol = Chem.MolFromSmiles(smiles)
+        if mol is None:
+            return np.zeros((fp_size,), dtype=np.float32)
+        arr = np.zeros((fp_size,), dtype=np.float32)
+        bits = list(generator.GetFingerprint(mol).GetOnBits())
+        if bits:
+            arr[bits] = 1.0
+        return arr
+    except Exception:
+        return np.zeros((fp_size,), dtype=np.float32)
+
+
+def compute_rich_2d_from_smiles(smiles: str, desc_mean: np.ndarray, desc_std: np.ndarray) -> np.ndarray:
+    """模块级富表征 = Morgan + MACCS + 理化(z-score, clip ±5)，供评估脚本复用。
+
+    desc_mean/desc_std 必须来自训练集（与 PrecomputedAffinityDataset 的统计一致）。
+    """
+    morgan = compute_morgan_from_smiles(smiles, MORGAN_FP_SIZE)
+    tail = np.zeros((MACCS_N_BITS + N_PHYSCHEM,), dtype=np.float32)
+    if smiles and smiles.strip():
+        try:
+            from rdkit import Chem
+            mol = Chem.MolFromSmiles(smiles)
+            if mol is not None:
+                maccs = compute_maccs_vector(mol)
+                desc = compute_physchem_vector(mol)
+                desc = (desc - np.asarray(desc_mean, dtype=np.float32)) / np.asarray(desc_std, dtype=np.float32)
+                desc = np.clip(desc, -5.0, 5.0).astype(np.float32)
+                tail = np.concatenate([maccs, desc]).astype(np.float32)
+        except Exception:
+            pass
+    return np.concatenate([morgan, tail]).astype(np.float32)
+
 
 def _normalize_id(raw: str) -> str:
     if raw is None:
@@ -67,6 +165,11 @@ class PrecomputedAffinityDataset(Dataset):
         iptm_min_threshold: Optional[float] = None,
         iptm_weight_mode: str = "none",
         use_pp_quality_features: bool = False,
+        use_2d_features: bool = False,
+        use_thermo_features: bool = False,
+        thermo_feature_file: Optional[str] = None,
+        primary_target_vocab: Optional[List[str]] = None,
+        rich_2d: bool = False,
     ):
         self.embeddings_dir = Path(embeddings_dir)
         self.target_dir = Path(target_dir) if target_dir is not None else None
@@ -82,6 +185,23 @@ class PrecomputedAffinityDataset(Dataset):
         self.primary_targets: Dict[str, str] = {}
         self.predefined_splits: Dict[str, str] = {}
         self.pp_quality_cache: Dict[str, Dict[str, np.ndarray]] = {}
+        self.record_smiles: Dict[str, str] = {}
+        # ---- 2D 辅助特征（Morgan 指纹 + 靶点索引）----
+        self.use_2d_features = bool(use_2d_features)
+        self.rich_2d = bool(rich_2d)
+        self.morgan_fp_size = MORGAN_FP_SIZE
+        self.fp_size = rich_fp_dim() if self.rich_2d else MORGAN_FP_SIZE
+        self.desc_mean = np.zeros((N_PHYSCHEM,), dtype=np.float32)
+        self.desc_std = np.ones((N_PHYSCHEM,), dtype=np.float32)
+        self._target_to_index: Dict[str, int] = {}
+        self._fp_cache: Dict[str, np.ndarray] = {}
+        self._fp_generator = None
+        self._external_vocab = sorted({str(x).strip() for x in (primary_target_vocab or []) if str(x).strip()})
+        # ---- 热力学 ΔG 辅助特征（单点 MM-GBSA，per-target z-scored）----
+        self.use_thermo_features = bool(use_thermo_features)
+        self._thermo_cache: Dict[str, np.ndarray] = {}
+        if self.use_thermo_features:
+            self._thermo_cache = self._load_thermo_cache(thermo_feature_file)
 
         if self.use_pp_quality_features:
             self.pp_quality_cache = self._load_pp_quality_cache()
@@ -113,6 +233,11 @@ class PrecomputedAffinityDataset(Dataset):
                     or lower_map.get("primary_target")
                     or next((c for c in reader.fieldnames if c.lower().replace("_", "") == "primarytarget"), None)
                 )
+                smiles_col = (
+                    lower_map.get("molecule_smiles")
+                    or lower_map.get("smiles")
+                    or lower_map.get("canonical_smiles")
+                )
                 split_col = (
                     lower_map.get("split")
                     or lower_map.get("data_split")
@@ -128,6 +253,8 @@ class PrecomputedAffinityDataset(Dataset):
                     rid = _normalize_id(row.get(id_col, ""))
                     if target_col is not None:
                         self.primary_targets[rid] = str(row.get(target_col, "")).strip()
+                    if smiles_col is not None:
+                        self.record_smiles[rid] = str(row.get(smiles_col, "")).strip()
                     if split_col is not None:
                         split_val = str(row.get(split_col, "")).strip().lower()
                         if split_val in {"train", "val", "test"}:
@@ -168,6 +295,21 @@ class PrecomputedAffinityDataset(Dataset):
         else:
             if self.require_labels:
                 raise ValueError("labels_file required when require_labels=True")
+
+        # ---- 2D 特征: 靶点索引 vocab（与模型侧 1-based 约定一致，0 = 未知）----
+        if self.use_2d_features:
+            vocab = list(self._external_vocab)
+            if not vocab:
+                vocab = sorted({v for v in self.primary_targets.values() if v})
+            self._target_to_index = {name: i + 1 for i, name in enumerate(vocab)}
+            if self.verbose:
+                print(f"[DATASET] 2D 特征启用: fp size={self.fp_size}, target vocab={len(self._target_to_index)}")
+
+        # ---- 富化学表征: 训练集理化描述符 z-score 统计 ----
+        if self.rich_2d:
+            self._compute_physchem_stats()
+            if self.verbose:
+                print(f"[DATASET] 富化学表征启用: Morgan{MORGAN_FP_SIZE}+MACCS{MACCS_N_BITS}+理化{N_PHYSCHEM} = {self.fp_size} 维")
 
          # Normalize labels for better training stability
 #        if len(self.labels) > 0:
@@ -217,70 +359,123 @@ class PrecomputedAffinityDataset(Dataset):
                 print(f"  - *_embeddings_*.npz 格式: {len(all_emb_files_2)} 个")
 
         
-        self.record_ids: List[str] = []
+        # Reuse a validated embedding manifest when the embedding files and label file
+        # are unchanged. The one-time index is generated only after this loader has
+        # completed its full array/finite-value validation.
+        index_path = self.embeddings_dir / ".affinity_embedding_index.json"
+        file_signatures = {}
         for f in all_emb_files:
-            # 从文件名中提取 record ID
-            # 格式1: embeddings_XXX.npz -> XXX
-            # 格式2: AAA_embeddings_BBB.npz -> BBB (取 _embeddings_ 后面的部分)
-            fname = f.stem  # 不含扩展名
-            if fname.startswith("embeddings_"):
-                # 格式1: embeddings_XXX.npz -> XXX (原有训练集格式)
-                rid_full = fname.replace("embeddings_", "")
-            elif "_embeddings_" in fname:
-                # 格式2: XXX_embeddings_XXX.npz -> 使用完整文件名作为 ID (外部测试集格式)
-                rid_full = fname  # 不截取，保持完整
-            else:
-                rid_full = fname
-
-           
-            
-            rid_norm = _normalize_id(rid_full)
-
-            if self.require_labels and rid_norm not in self.labels:
-                if self.verbose:
-                    print(f"[DATASET] Skip {rid_full}: no label for id {rid_norm}")
-                continue
             try:
-                data = np.load(f, allow_pickle=True)
-            except Exception as e:
-                if self.verbose:
-                    print(f"[DATASET] Skip {rid_full}: load error {e}")
-                continue
-            # require arrays
-            if not any(k in data for k in ("s_inputs", "s")) or not any(k in data for k in ("x_pred",)) or not any(k in data for k in ("z_affinity", "z")):
-                if self.verbose:
-                    print(f"[DATASET] Skip {rid_full}: missing arrays keys; available: {list(data.keys())}")
-                continue
-            s_inputs = np.asarray(data.get("s_inputs", data.get("s", None)))
-            if s_inputs is None:
-                continue
-            # squeeze leading singleton dims
-            while s_inputs.ndim > 1 and s_inputs.shape[0] == 1:
-                s_inputs = s_inputs.squeeze(0)
-            seq_len = int(s_inputs.shape[0])
-            if seq_len > self.max_len:
-                if self.verbose:
-                    print(f"[DATASET] Skip {rid_full}: seq_len {seq_len} > {self.max_len}")
-                continue
+                st = f.stat()  # follows symlinks, so target changes invalidate the cache
+                file_signatures[f.name] = {
+                    "realpath": str(f.resolve()), "size": st.st_size,
+                    "mtime_ns": st.st_mtime_ns,
+                }
+            except OSError:
+                file_signatures[f.name] = {"missing": True}
+        # Split-specific label files may differ in path/content metadata while sharing
+        # the same sample IDs; only the normalized ID set controls this file index.
+        label_signature = sorted(self.labels.keys()) if self.require_labels else None
+        index_signature = {
+            "schema": 1, "root": str(self.embeddings_dir.resolve()),
+            "max_len": self.max_len, "require_labels": bool(self.require_labels),
+            "labels": label_signature, "files": file_signatures,
+        }
+        cached_records = None
+        try:
+            with index_path.open("r", encoding="utf-8") as f:
+                cache = json.load(f)
+            if cache.get("signature") == index_signature and cache.get("validation") == "full_array_scan":
+                cached_records = cache.get("records", {})
+        except (OSError, ValueError, TypeError):
+            pass
+
+        self.record_ids: List[str] = []
+        if cached_records is not None:
+            if self.verbose:
+                print(f"[DATASET INIT] Embedding index cache hit: {index_path}")
+            for f in all_emb_files:
+                info = cached_records.get(f.name)
+                if info is None:
+                    continue
+                rid_full = info["record_id"]
+                rid_norm = _normalize_id(rid_full)
+                if self.require_labels and rid_norm not in self.labels:
+                    continue
+                iptm_value = float(info.get("iptm", 0.0))
+                if self.iptm_min_threshold is not None and iptm_value < self.iptm_min_threshold:
+                    continue
+                self.record_ids.append(rid_full)
+                self.record_iptm[rid_full] = iptm_value
+                if self.use_pp_quality_features:
+                    pp_stats = self._extract_pp_quality_from_structure(rid_full, iptm_value)
+                    self.record_pp_features[rid_full] = pp_stats["pp_features"]
+                    self.record_pp_quality_target[rid_full] = pp_stats["pp_quality_target"]
+        else:
+            if self.verbose and index_path.exists():
+                print("[DATASET INIT] Embedding index stale or invalid; rescanning embeddings")
+            index_records = {}
+            for f in all_emb_files:
+                fname = f.stem
+                if fname.startswith("embeddings_"):
+                    rid_full = fname.replace("embeddings_", "")
+                elif "_embeddings_" in fname:
+                    rid_full = fname
+                else:
+                    rid_full = fname
+                rid_norm = _normalize_id(rid_full)
+                if self.require_labels and rid_norm not in self.labels:
+                    continue
+                try:
+                    data = np.load(f, allow_pickle=True)
+                except Exception as e:
+                    if self.verbose:
+                        print(f"[DATASET] Skip {rid_full}: load error {e}")
+                    continue
+                if not any(k in data for k in ("s_inputs", "s")) or not any(k in data for k in ("x_pred",)) or not any(k in data for k in ("z_affinity", "z")):
+                    if self.verbose:
+                        print(f"[DATASET] Skip {rid_full}: missing required arrays; available: {list(data.keys())}")
+                    continue
+                s_inputs = np.asarray(data.get("s_inputs", data.get("s", None)))
+                if s_inputs is None:
+                    continue
+                while s_inputs.ndim > 1 and s_inputs.shape[0] == 1:
+                    s_inputs = s_inputs.squeeze(0)
+                seq_len = int(s_inputs.shape[0])
+                if seq_len > self.max_len:
+                    if self.verbose:
+                        print(f"[DATASET] Skip {rid_full}: seq_len {seq_len} > {self.max_len}")
+                    continue
+                try:
+                    ok = all(_is_finite_array(np.asarray(data.get(k))) for k in ("s_inputs", "x_pred", "z_affinity"))
+                except Exception:
+                    ok = False
+                if not ok:
+                    if self.verbose:
+                        print(f"[DATASET] Skip {rid_full}: non-finite arrays")
+                    continue
+                iptm_value = self._extract_iptm_value(data)
+                index_records[f.name] = {"record_id": rid_full, "iptm": float(iptm_value)}
+                if self.iptm_min_threshold is not None and iptm_value < self.iptm_min_threshold:
+                    continue
+                self.record_ids.append(rid_full)
+                self.record_iptm[rid_full] = iptm_value
+                if self.use_pp_quality_features:
+                    pp_stats = self._extract_pp_quality_from_structure(rid_full, iptm_value)
+                    self.record_pp_features[rid_full] = pp_stats["pp_features"]
+                    self.record_pp_quality_target[rid_full] = pp_stats["pp_quality_target"]
+            # Cache only after completing the exact full validation pass above.
             try:
-                ok = all(_is_finite_array(np.asarray(data.get(k))) for k in ("s_inputs", "x_pred", "z_affinity"))
-            except Exception:
-                ok = False
-            if not ok:
+                tmp_path = index_path.with_name(index_path.name + f".tmp.{os.getpid()}")
+                with tmp_path.open("w", encoding="utf-8") as f:
+                    json.dump({"signature": index_signature, "validation": "full_array_scan", "records": index_records}, f)
+                os.replace(tmp_path, index_path)
                 if self.verbose:
-                    print(f"[DATASET] Skip {rid_full}: non-finite arrays")
-                continue
-            iptm_value = self._extract_iptm_value(data)
-            if self.iptm_min_threshold is not None and iptm_value < self.iptm_min_threshold:
+                    print(f"[DATASET INIT] Wrote embedding index: {index_path}")
+            except OSError as e:
                 if self.verbose:
-                    print(f"[DATASET] Skip {rid_full}: iptm {iptm_value:.4f} < {self.iptm_min_threshold:.4f}")
-                continue
-            self.record_ids.append(rid_full)
-            self.record_iptm[rid_full] = iptm_value
-            if self.use_pp_quality_features:
-                pp_stats = self._extract_pp_quality_from_structure(rid_full, iptm_value)
-                self.record_pp_features[rid_full] = pp_stats["pp_features"]
-                self.record_pp_quality_target[rid_full] = pp_stats["pp_quality_target"]
+                    print(f"[DATASET INIT] Could not write embedding index: {e}")
+
         if self.verbose:
             print(f"[DATASET INIT] {len(self.record_ids)} samples retained")
             if len(self.record_iptm) > 0:
@@ -424,6 +619,9 @@ class PrecomputedAffinityDataset(Dataset):
         if target_value is None:
             return 0
         return _log_ic50_to_class3_value(float(target_value))
+
+    def get_normalized_id_for_index(self, idx: int) -> str:
+        return _normalize_id(self.record_ids[idx])
     
     def get_class_distribution(self, num_classes: int = 6) -> Dict[int, int]:
         """
@@ -563,6 +761,106 @@ class PrecomputedAffinityDataset(Dataset):
                 closest_class = cls
         
         return closest_class
+
+    def _load_thermo_cache(self, thermo_feature_file: Optional[str]) -> Dict[str, np.ndarray]:
+        """加载热力学 ΔG 辅助特征 CSV: 列 = rid,dg_std,has_thermo。
+
+        返回 {rid_norm: np.array([dg_std, has_thermo], dtype=float32)}。
+        dg_std 已按靶点在 TRAIN 集统计上 z-score 化（缺 ΔG 的样本不在表内 → [0, 0]）。
+        """
+        cache: Dict[str, np.ndarray] = {}
+        if not thermo_feature_file:
+            return cache
+        path = Path(thermo_feature_file)
+        if not path.exists():
+            if self.verbose:
+                print(f"[THERMO] 特征文件不存在: {path}（ΔG 全为 0）")
+            return cache
+        import csv
+        with open(path, encoding="utf-8-sig") as f:
+            for row in csv.DictReader(f):
+                rid = str(int(float(row["rid"])))
+                dg_std = float(row["dg_std"])
+                has_thermo = float(row.get("has_thermo", 1.0))
+                pocket_std = float(row.get("pocket_std", 0.0))
+                has_pocket = float(row.get("has_pocket", 0.0))
+                cache[_normalize_id(rid)] = np.array(
+                    [dg_std, has_thermo, pocket_std, has_pocket], dtype=np.float32)
+        if self.verbose:
+            print(f"[THERMO] 热力学 ΔG 特征加载: {len(cache)} 条 -> {path}")
+        return cache
+
+    def _compute_fingerprint(self, smiles: str) -> np.ndarray:
+        """Morgan 指纹 (radius=2, fpSize=2048, includeChirality=True)。
+
+        与 interface_residual_probe_20261103 的冻结 2D LogReg 基线保持同一指纹配置，
+        保证 2D 辅助分支与"2D-only 上限"的证据链可比。
+        """
+        return self._morgan_from_smiles(smiles)
+
+    def _morgan_from_smiles(self, smiles: str) -> np.ndarray:
+        if not smiles or not smiles.strip():
+            return np.zeros((self.morgan_fp_size,), dtype=np.float32)
+        try:
+            from rdkit import Chem
+            from rdkit.Chem import AllChem
+            if self._fp_generator is None:
+                self._fp_generator = AllChem.GetMorganGenerator(
+                    radius=2, fpSize=self.morgan_fp_size, includeChirality=True
+                )
+            mol = Chem.MolFromSmiles(smiles)
+            if mol is None:
+                return np.zeros((self.morgan_fp_size,), dtype=np.float32)
+            fp = self._fp_generator.GetFingerprint(mol)
+            arr = np.zeros((self.morgan_fp_size,), dtype=np.float32)
+            on_bits = list(fp.GetOnBits())
+            if on_bits:
+                arr[on_bits] = 1.0
+            return arr
+        except Exception:
+            return np.zeros((self.morgan_fp_size,), dtype=np.float32)
+
+    def _compute_physchem_stats(self) -> None:
+        """从训练集 split 计算理化描述符 mean/std（z-score 标准化，std=0 -> 1）。"""
+        from rdkit import Chem
+        vals = []
+        for rid in self.record_smiles:
+            if self.predefined_splits.get(rid, "train") != "train":
+                continue
+            smi = self.record_smiles.get(rid, "")
+            if not smi or not smi.strip():
+                continue
+            try:
+                mol = Chem.MolFromSmiles(smi)
+            except Exception:
+                mol = None
+            if mol is None:
+                continue
+            vals.append(compute_physchem_vector(mol))
+        if not vals:
+            return
+        arr = np.stack(vals, axis=0).astype(np.float32)
+        self.desc_mean = arr.mean(axis=0).astype(np.float32)
+        self.desc_std = arr.std(axis=0).astype(np.float32)
+        self.desc_std[self.desc_std < 1e-6] = 1.0
+
+    def _compute_rich_2d(self, smiles: str) -> np.ndarray:
+        """富化学表征 = [Morgan 2048 || MACCS 166 || 理化 34(z-score, clip ±5)]。"""
+        morgan = self._morgan_from_smiles(smiles)
+        tail = np.zeros((MACCS_N_BITS + N_PHYSCHEM,), dtype=np.float32)
+        if smiles and smiles.strip():
+            try:
+                from rdkit import Chem
+                mol = Chem.MolFromSmiles(smiles)
+                if mol is not None:
+                    maccs = compute_maccs_vector(mol)
+                    desc = compute_physchem_vector(mol)
+                    desc = (desc - self.desc_mean) / self.desc_std
+                    desc = np.clip(desc, -5.0, 5.0).astype(np.float32)
+                    tail = np.concatenate([maccs, desc]).astype(np.float32)
+            except Exception:
+                pass
+        return np.concatenate([morgan, tail]).astype(np.float32)
 
     def __getitem__(self, idx: int):
         rid_full = self.record_ids[idx]
@@ -760,6 +1058,13 @@ class PrecomputedAffinityDataset(Dataset):
             "primary_target": self.primary_targets.get(rid_norm, ""),
             "_record_id": rid_full,
         }
+        if contact_index_path() is not None:
+            target_name = self.primary_targets.get(rid_norm, "")
+            pair_indices, pair_masks, pair_features = contact_pairs(
+                rid_norm, target_name, mol_type, s_inputs_t.shape[0])
+            sample["pl_contact_indices"] = pair_indices
+            sample["pl_contact_masks"] = pair_masks
+            sample["pl_contact_features"] = pair_features
         if self.use_pp_quality_features:
             sample["pp_features"] = torch.from_numpy(
                 self.record_pp_features.get(rid_full, np.zeros((5,), dtype=np.float32))
@@ -767,5 +1072,22 @@ class PrecomputedAffinityDataset(Dataset):
             sample["pp_quality_target"] = torch.from_numpy(
                 self.record_pp_quality_target.get(rid_full, np.zeros((6,), dtype=np.float32))
             ).float()
+        if self.use_2d_features:
+            fp = self._fp_cache.get(rid_norm)
+            if fp is None:
+                if self.rich_2d:
+                    fp = self._compute_rich_2d(self.record_smiles.get(rid_norm, ""))
+                else:
+                    fp = self._compute_fingerprint(self.record_smiles.get(rid_norm, ""))
+                self._fp_cache[rid_norm] = fp
+            sample["fp_2d"] = torch.from_numpy(fp).float()          # [fp_size]
+            target_name = self.primary_targets.get(rid_norm, "")
+            sample["target_idx"] = torch.tensor(
+                self._target_to_index.get(target_name, 0), dtype=torch.long
+            )  # 标量，0 = 未知靶点
+        if self.use_thermo_features:
+            # [dg_std, has_thermo, pocket_std, has_pocket]（缺失 → 0）
+            dg = self._thermo_cache.get(rid_norm, np.zeros((4,), dtype=np.float32))
+            sample["dg_binding"] = torch.from_numpy(dg).float()
 
         return sample

@@ -30,6 +30,8 @@ def read_label_map(xlsx_path: Path, col_letter: str) -> dict:
             val = '' if v is None or v.text is None else v.text
             if c.attrib.get('t') == 's' and val != '':
                 val = shared[int(val)]
+            elif c.attrib.get('t') == 'inlineStr':
+                val = ''.join(t.text or '' for t in c.findall('.//main:t', NS))
             cells[col] = val
         sid = str(cells.get('A', '')).strip()
         label = str(cells.get(col_letter, '')).strip()
@@ -57,10 +59,14 @@ def eval_csv(csv_path: Path, label_map: dict) -> dict:
     total = 0
     correct = 0
     rows = []
+    seen = set()
     with open(csv_path, newline='') as f:
         reader = csv.DictReader(f)
         for row in reader:
             sid = str(row.get('sample_id', '')).strip()
+            if sid in seen:
+                raise ValueError(f'Duplicate prediction ID: {sid}')
+            seen.add(sid)
             if sid not in label_map:
                 continue
             pred = row.get('model_pred_class_3', '')
@@ -87,68 +93,93 @@ def eval_csv(csv_path: Path, label_map: dict) -> dict:
     }
 
 
-def run_predict(pybin: str, script_dir: Path, root: Path, ckpt: Path, boltz2_ckpt: Path, device: str, out_csv: Path, primary_target: str, formal: bool):
-    cmd = [
-        pybin,
-        str(script_dir / 'batch_predict_test_results_root.py'),
-        '--test_results_root', str(root),
-        '--model_checkpoint', str(ckpt),
-        '--boltz2_checkpoint', str(boltz2_ckpt),
-        '--device', device,
-        '--output_csv', str(out_csv),
-        '--primary_target', primary_target,
-    ]
-    if formal:
-        cmd.append('--use_formal_target_logic')
-    subprocess.run(cmd, cwd=str(script_dir), check=True)
+def prepare_job(root, output_dir, target, label_map):
+    from precompute_pp_quality_cache import load_conf, analyze_pre_affinity
+    files = sorted(root.glob('boltz_results_*/predictions/*/embeddings_*.npz'))
+    if not files:
+        raise FileNotFoundError(f'No embeddings under {root}')
+    ids, rows = set(), []
+    for path in files:
+        sid = path.stem.removeprefix('embeddings_')
+        if sid in ids:
+            raise ValueError(f'Duplicate generalization ID {sid} in {root}')
+        ids.add(sid)
+        pre = path.parent / f'pre_affinity_{sid}.npz'
+        conf = path.parent / f'confidence_{sid}_model_0.json'
+        if not pre.is_file() or not conf.is_file():
+            raise FileNotFoundError(f'PP quality inputs missing for {sid}: {pre}, {conf}')
+        stats = {**load_conf(conf), **analyze_pre_affinity(pre)}
+        rows.append({'record_id': sid, 'normalized_id': sid, **stats})
+    cache_path = output_dir / f'{target}_pp_quality_cache.csv'
+    with cache_path.open('w', encoding='utf-8-sig', newline='') as handle:
+        writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+    annotated = sorted(sid for sid in ids if allowed_classes(label_map.get(sid, '')) is not None)
+    if not annotated:
+        raise ValueError(f'No labelled generalization samples for {target}')
+    return {'target': target, 'root': str(root), 'sample_ids': sorted(ids),
+            'embedding_count': len(files), 'labelled_ids': annotated,
+            'labelled_count': len(annotated), 'pp_cache': str(cache_path),
+            'missing_labelled_ids': sorted(set(label_map)-ids)}
 
 
 def main():
-    ap = argparse.ArgumentParser()
+    ap = argparse.ArgumentParser(description='One final generalization evaluation, with matching template PP features.')
     ap.add_argument('--run_out', required=True)
-    ap.add_argument('--best_ckpt', required=True)
+    ap.add_argument('--best_ckpt')
     ap.add_argument('--boltz2_checkpoint', required=True)
-    ap.add_argument('--python_bin', required=True)
+    ap.add_argument('--python_bin', default=sys.executable)
     ap.add_argument('--device', default='cuda:0')
-    ap.add_argument('--test_results_root', required=True, help='GSPT1 test results_root directory')
-    ap.add_argument('--test1_results_root', required=True, help='IKZF1 test results_root directory')
-    ap.add_argument('--excel', required=True, help='Local evaluation labels workbook')
+    ap.add_argument('--test_results_root', required=True)
+    ap.add_argument('--test1_results_root', required=True)
+    ap.add_argument('--excel', required=True)
+    ap.add_argument('--training_manifest')
+    ap.add_argument('--prepare_only', action='store_true', help='Check inputs and prepare PP features without loading a model')
     args = ap.parse_args()
-
     script_dir = Path(__file__).resolve().parent
-    run_out = Path(args.run_out)
-    ckpt = Path(args.best_ckpt)
-    boltz2_ckpt = Path(args.boltz2_checkpoint)
-    test_root = Path(args.test_results_root)
-    test1_root = Path(args.test1_results_root)
-    excel = Path(args.excel)
-
-    jobs = [
-        ('test_all_plain', test_root, test_root / 'posttrain_model_predictions_plain.csv', 'GSPT1', False, 'K'),
-        ('test_all_formal_gspt1', test_root, test_root / 'posttrain_model_predictions_formal_gspt1.csv', 'GSPT1', True, 'K'),
-        ('test1_plain', test1_root, test1_root / 'posttrain_model_predictions_plain.csv', 'IKZF1', False, 'L'),
-        ('test1_formal_ikzf1', test1_root, test1_root / 'posttrain_model_predictions_formal_ikzf1.csv', 'IKZF1', True, 'L'),
-    ]
-
-    summary = {'best_ckpt': str(ckpt), 'jobs': []}
-    label_maps = {'K': read_label_map(excel, 'K'), 'L': read_label_map(excel, 'L')}
-
-    for name, root, out_csv, target, formal, col in jobs:
-        run_predict(args.python_bin, script_dir, root, ckpt, boltz2_ckpt, args.device, out_csv, target, formal)
-        metrics = eval_csv(out_csv, label_maps[col])
-        summary['jobs'].append({
-            'name': name,
-            'output_csv': str(out_csv),
-            'label_col': col,
-            'metrics': metrics,
-        })
-        acc = metrics['accuracy']
-        acc_str = 'NA' if acc is None else f"{acc*100:.2f}%"
-        print(f"[POST-EVAL] {name}: {metrics['correct']}/{metrics['n']} = {acc_str}")
-
-    out_json = run_out / 'posttrain_generalization_eval.json'
-    out_json.write_text(json.dumps(summary, indent=2, ensure_ascii=False))
-    print(f"[POST-EVAL] saved: {out_json}")
+    predictor = script_dir/'batch_predict_test_results_root.py'
+    if not predictor.is_file():
+        raise FileNotFoundError(f'Prediction helper missing: {predictor}')
+    output_dir = Path(args.run_out).resolve()/'generalization'
+    output_dir.mkdir(parents=True, exist_ok=True)
+    train_ids = set()
+    if args.training_manifest:
+        train_ids = {x['id'] for x in json.loads(Path(args.training_manifest).read_text())['samples']}
+    jobs = []
+    for target, root, col in [('GSPT1', args.test_results_root, 'K'), ('IKZF1', args.test1_results_root, 'L')]:
+        label_map = read_label_map(Path(args.excel), col)
+        job = prepare_job(Path(root).resolve(), output_dir, target, label_map)
+        overlap = train_ids & set(job['sample_ids'])
+        if overlap:
+            raise ValueError(f'Generalization IDs occur in training corpus: {sorted(overlap)}')
+        job['label_col'] = col
+        jobs.append((job, label_map))
+    (output_dir/'input_manifest.json').write_text(json.dumps([j for j, _ in jobs], ensure_ascii=False, indent=2))
+    if args.prepare_only:
+        print('[GENERALIZATION] Inputs and PP feature caches ready: ' + str(output_dir))
+        for job, _ in jobs:
+            print(f"[GENERALIZATION] {job['target']}: inputs={job['embedding_count']}, labelled={job['labelled_count']}")
+        return
+    ckpt = Path(args.best_ckpt).resolve() if args.best_ckpt else None
+    if ckpt is None or not ckpt.is_file():
+        raise FileNotFoundError('A valid --best_ckpt is required for prediction')
+    summary = {'best_ckpt': str(ckpt), 'protocol': 'template inputs; complete PP features; no test-based tuning', 'jobs': []}
+    for job, label_map in jobs:
+        out_csv = output_dir / f"{job['target']}_predictions.csv"
+        subprocess.run([args.python_bin, str(predictor), '--test_results_root', job['root'],
+                        '--model_checkpoint', str(ckpt), '--boltz2_checkpoint', args.boltz2_checkpoint,
+                        '--device', args.device, '--output_csv', str(out_csv),
+                        '--primary_target', job['target'], '--pp_quality_cache', job['pp_cache']],
+                       cwd=script_dir, check=True)
+        metrics = eval_csv(out_csv, label_map)
+        if {r['sample_id'] for r in metrics['rows']} != set(job['labelled_ids']):
+            raise RuntimeError(f"Prediction coverage mismatch for {job['target']}")
+        summary['jobs'].append({**job, 'output_csv': str(out_csv), 'metrics': metrics})
+        print(f"[POST-EVAL] {job['target']}: {metrics['correct']}/{metrics['n']} = {metrics['accuracy']:.2%}")
+    report = Path(args.run_out).resolve()/'posttrain_generalization_eval.json'
+    report.write_text(json.dumps(summary, ensure_ascii=False, indent=2))
+    print(f'[POST-EVAL] saved: {report}')
 
 
 if __name__ == '__main__':

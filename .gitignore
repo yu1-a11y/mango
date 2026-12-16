@@ -21,3 +21,13 @@ pipeline.log
 *.pdf
 raw_artifacts/
 charts/
+
+paper_data/
+launchers/
+/code/pretrain_2d_encoder.py
+/code/run_old_baseline.py
+/code/modules/heads0302.py
+/code/modules/losses0302.py
+/code/modules/losses0309.py
+/code/modules/losses1.py
+/code/modules/pair_decomposition_coarse.py

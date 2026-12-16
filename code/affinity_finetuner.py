@@ -51,6 +51,7 @@ from modules.losses import (
     ordinal_aware_label_smoothing,
     threshold_gap_regularization,
     multi_task_ordinal_loss,
+    soft_target_ce_loss,
 )
 from visualization import (
     generate_best_epoch_visualizations,
@@ -123,6 +124,100 @@ class SingleRepProjection(nn.Module):
 
 
 # =====================================================================
+# 消融项 (1): 2D 辅助分支（Morgan 指纹 + 靶点条件化，零初始化门控）
+# =====================================================================
+class TwoDimAux(nn.Module):
+    """2D 化学指纹辅助分支。
+
+    设计原则:
+    * z 特征为主干（pair decomposition 输出），2D 为补充 —— 输出经零初始化
+      gate 接入，warmstart 时行为与原模型完全一致，梯度可自行打开门控;
+    * 靶点条件化用 tanh 缩放的零初始化残差，避免破坏指纹投影初始化;
+    * 输出维度小 (aux_dim)，防止 2D 路径稀释主干信号。
+    """
+
+    def __init__(
+        self,
+        fp_dim: int = 2048,
+        aux_dim: int = 64,
+        n_targets: int = 0,
+        target_cond_dim: int = 8,
+        dropout: float = 0.25,
+        gate_init: float = -10.0,
+    ):
+        super().__init__()
+        self.fp_dim = int(fp_dim)
+        self.aux_dim = int(aux_dim)
+        self.fp_proj = nn.Sequential(
+            nn.Linear(self.fp_dim, 256),
+            nn.LayerNorm(256),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(256, self.aux_dim),
+            nn.LayerNorm(self.aux_dim),
+            nn.GELU(),
+        )
+        if int(n_targets or 0) > 0:
+            self.target_embedding = nn.Embedding(int(n_targets) + 1, int(target_cond_dim))
+            self.target_proj = nn.Linear(int(target_cond_dim), self.aux_dim, bias=False)
+            nn.init.zeros_(self.target_proj.weight)
+            self.target_scale = nn.Parameter(torch.tensor(0.0))
+        else:
+            self.target_embedding = None
+            self.target_proj = None
+            self.target_scale = None
+        # 零初始化门控: sigmoid(-10)≈4.5e-5，初始输出≈0，warmstart 安全;
+        # gate_init 可调（如 -4 → sigmoid≈0.018），用于消融 gate 打开速度的影响
+        self.gate_logit = nn.Parameter(torch.tensor(float(gate_init)))
+
+    def forward(self, fp_2d: torch.Tensor, target_idx: torch.Tensor) -> torch.Tensor:
+        h = self.fp_proj(fp_2d)  # [B, aux_dim]
+        if (
+            target_idx is not None
+            and self.target_embedding is not None
+            and self.target_proj is not None
+        ):
+            t_emb = self.target_embedding(target_idx)          # [B, D]
+            t_delta = self.target_proj(t_emb)                  # [B, aux_dim]
+            scale = torch.tanh(self.target_scale)
+            h = h + scale * t_delta
+        gate = torch.sigmoid(self.gate_logit)
+        return gate * h
+
+
+# =====================================================================
+# 热力学 ΔG 辅助分支（单点 MM-GBSA，per-target z-scored）
+# =====================================================================
+class ThermoAux(nn.Module):
+    """热力学 ΔG 辅助分支（标量 ΔG_binding + 是否存在标志）。
+
+    设计原则:
+    * ΔG 为主干（z + PP）之外的补充标量信号（GSPT1 用裁剪口袋、IKZF1 用全结构的单点 MM-GBSA）;
+    * 输入 [dg_std, has_thermo]（dg_std 为按靶点 z-score 的 ΔG，has_thermo=1 表示该样本有 ΔG，
+      0 表示缺失/非 GSPT1/IKZF1 靶点，此时输入 [0,0]）;
+    * 输出经 gate 接入，gate_init=-10 时 warmstart 行为与原模型一致（sigmoid(-10)≈4.5e-5）；
+      与 2D 分支同构，便于消融对比（zero-init vs open 注入）。
+    """
+
+    def __init__(self, aux_dim: int = 32, dropout: float = 0.25, gate_init: float = -10.0):
+        super().__init__()
+        self.aux_dim = int(aux_dim)
+        self.proj = nn.Sequential(
+            nn.Linear(4, 16),
+            nn.GELU(),
+            nn.Linear(16, self.aux_dim),
+            nn.LayerNorm(self.aux_dim),
+            nn.GELU(),
+        )
+        self.gate_logit = nn.Parameter(torch.tensor(float(gate_init)))
+
+    def forward(self, dg: torch.Tensor) -> torch.Tensor:
+        h = self.proj(dg)  # [B, aux_dim]
+        gate = torch.sigmoid(self.gate_logit)
+        return gate * h
+
+
+# =====================================================================
 # 主 LightningModule
 # =====================================================================
 class Boltz2AffinityFinetune(LightningModule):
@@ -148,6 +243,7 @@ class Boltz2AffinityFinetune(LightningModule):
         use_iptm: bool = True,
         pair_branch_mode: str = "all",
         pair_branch_pp_residual_weight: float = 1.0,
+        use_interface_pl_pooling: bool = False,
         # 有序回归
         use_ordinal_regression: bool = False,
         num_classes: int = 6,
@@ -195,6 +291,28 @@ class Boltz2AffinityFinetune(LightningModule):
         pp_feature_proj_dim: int = 16,
         use_pp_quality_aux_head: bool = False,
         pp_quality_aux_loss_weight: float = 0.0,
+        # ===== 消融项 (1)(2) 新增参数 =====
+        use_2d_aux: bool = False,                    # 2D Morgan 指纹辅助分支
+        fp_2d_dim: int = 2048,
+        fp_aux_dim: int = 64,
+        two_dim_gate_init: float = -10.0,            # 2D 门控 logit 初值（-4 时开局贡献≈1.8%）
+        two_dim_pretrained_ckpt: Optional[str] = None,  # 预训练 2D 编码器 checkpoint（warmstart fp_proj）
+        two_dim_freeze_encoder: bool = True,         # 是否冻结预训练后的 fp_proj
+        two_dim_residual_init_std: float = 0.0,      # 残差投影初始化 std（0=零初始化；>0=小随机）
+        # ===== 热力学 ΔG 辅助分支 =====
+        use_thermo_aux: bool = False,                # 单点 MM-GBSA ΔG_binding 辅助分支
+        thermo_aux_dim: int = 32,                    # 热力学分支隐维
+        thermo_gate_init: float = -10.0,             # 热力学门控 logit 初值（sigmoid(-10)≈4.5e-5，warmstart 兼容）
+        thermo_residual_init_std: float = 0.0,       # 热力学残差投影初始化 std（0=零初始化；>0=小随机=open 注入）
+        thermo_isolated_train: bool = False,          # 隔离训练：只训 thermo 分支 + 序数头，其余全部冻结
+        thermo_branch_lr: float = 1e-3,              # 隔离训练模式下 ΔG 分支专属 lr
+        use_target_conditional_thresholds: bool = False,  # 靶点条件化阈值
+        latent_mixup_prob: float = 0.0,              # latent mixup 概率（mid-only 时对中类样本恒为 1）
+        latent_mixup_alpha: float = 0.4,             # Beta(α, α) 插值系数分布
+        latent_mixup_mid_only: bool = True,          # 只对 3 类中活性样本做 mixup
+        latent_mixup_lowmid_boundary: bool = False,  # 低/中边界交叉 mixup（A+B 臂）
+        latent_mixup_midhigh_boundary: bool = False,  # 中/高边界交叉 mixup（IKZF1 限定, zt9）
+        latent_mixup_loss_weight: float = 0.5,
         primary_target_vocab: Optional[List[str]] = None,
         use_target_conditioning_head: bool = False,
         target_condition_dim: int = 8,
@@ -247,6 +365,7 @@ class Boltz2AffinityFinetune(LightningModule):
         self.use_iptm = bool(use_iptm)
         self.pair_branch_mode = str(pair_branch_mode).strip().lower()
         self.pair_branch_pp_residual_weight = float(pair_branch_pp_residual_weight)
+        self.use_interface_pl_pooling = bool(use_interface_pl_pooling)
 
         # ---- 有序回归参数 ----
         self.use_ordinal_regression = bool(use_ordinal_regression)
@@ -292,6 +411,29 @@ class Boltz2AffinityFinetune(LightningModule):
         self.pp_feature_proj_dim = int(pp_feature_proj_dim)
         self.use_pp_quality_aux_head = False
         self.pp_quality_aux_loss_weight = 0.0
+        # ---- 消融项 (1)(2) ----
+        self.use_2d_aux = bool(use_2d_aux)
+        self.fp_2d_dim = int(fp_2d_dim)
+        self.fp_aux_dim = int(fp_aux_dim)
+        self.two_dim_gate_init = float(two_dim_gate_init)
+        self.two_dim_pretrained_ckpt = two_dim_pretrained_ckpt
+        self.two_dim_freeze_encoder = bool(two_dim_freeze_encoder)
+        self.two_dim_residual_init_std = float(two_dim_residual_init_std)
+        # ---- 热力学 ΔG 辅助分支 ----
+        self.use_thermo_aux = bool(use_thermo_aux)
+        self.thermo_aux_dim = int(thermo_aux_dim)
+        self.thermo_gate_init = float(thermo_gate_init)
+        self.thermo_residual_init_std = float(thermo_residual_init_std)
+        self.thermo_isolated_train = bool(thermo_isolated_train)
+        self.thermo_branch_lr = float(thermo_branch_lr)
+        self.thermo_input_dim = 4  # [dg_std, has_thermo, pocket_std, has_pocket]
+        self.use_target_conditional_thresholds = bool(use_target_conditional_thresholds)
+        self.latent_mixup_prob = float(latent_mixup_prob)
+        self.latent_mixup_alpha = float(latent_mixup_alpha)
+        self.latent_mixup_mid_only = bool(latent_mixup_mid_only)
+        self.latent_mixup_lowmid_boundary = bool(latent_mixup_lowmid_boundary)
+        self.latent_mixup_midhigh_boundary = bool(latent_mixup_midhigh_boundary)
+        self.latent_mixup_loss_weight = float(latent_mixup_loss_weight)
         self.pp_feature_input_dim = 5
         self.pp_quality_target_dim = 6
         self.primary_target_vocab = sorted({str(x).strip() for x in (primary_target_vocab or []) if str(x).strip()})
@@ -640,6 +782,7 @@ class Boltz2AffinityFinetune(LightningModule):
                 use_iptm=self.use_iptm,
                 pair_branch_mode=self.pair_branch_mode,
                 pair_branch_pp_residual_weight=self.pair_branch_pp_residual_weight,
+                use_interface_pl_pooling=self.use_interface_pl_pooling,
             )
             mlp_input_dim = self.attention_output_dim
             self.attention_pooling = None
@@ -684,6 +827,52 @@ class Boltz2AffinityFinetune(LightningModule):
         else:
             self.pp_feature_proj = None
 
+        # ===== ★ 消融项 (1): 2D 辅助分支（零初始化残差注入）=====
+        # 设计: 2D 输出经零初始化 Linear 投影回主干特征维度后相加，
+        # 不改变 mlp_input_dim → ordinal head 与 warmstart checkpoint 严格形状兼容
+        # （concat 方案会把 head 输入 56→120，导致 load_state_dict 尺寸冲突）。
+        if self.use_2d_aux:
+            self.two_dim_aux = TwoDimAux(
+                fp_dim=self.fp_2d_dim,
+                aux_dim=self.fp_aux_dim,
+                n_targets=len(self.primary_target_vocab),
+                target_cond_dim=self.target_condition_dim,
+                dropout=self.dropout,
+                gate_init=self.two_dim_gate_init,
+            )
+            self.two_dim_residual_proj = nn.Linear(self.fp_aux_dim, mlp_input_dim, bias=False)
+            if self.two_dim_residual_init_std and self.two_dim_residual_init_std > 0:
+                nn.init.normal_(self.two_dim_residual_proj.weight, mean=0.0, std=self.two_dim_residual_init_std)
+                print(f"[INFO] ★ 2D 残差投影非零初始化: std={self.two_dim_residual_init_std}")
+            else:
+                nn.init.zeros_(self.two_dim_residual_proj.weight)
+            print(f"[INFO] ★ 2D 辅助分支已创建(残差注入): fp={self.fp_2d_dim} → aux={self.fp_aux_dim} → +{mlp_input_dim}, targets={len(self.primary_target_vocab)}")
+            if self.two_dim_pretrained_ckpt:
+                self._load_2d_pretrained(self.two_dim_pretrained_ckpt)
+        else:
+            self.two_dim_aux = None
+            self.two_dim_residual_proj = None
+
+        # ===== ★ 热力学 ΔG 辅助分支（零/小随机初始化残差注入，与 2D 分支同构）=====
+        # 输入 [dg_std, has_thermo, pocket_std, has_pocket]（4 维），经 ThermoAux 升维到 thermo_aux_dim，
+        # 再投影回主干特征维度相加，保持 mlp_input_dim 不变（warmstart 兼容）。
+        if self.use_thermo_aux:
+            self.thermo_aux = ThermoAux(
+                aux_dim=self.thermo_aux_dim,
+                dropout=self.dropout,
+                gate_init=self.thermo_gate_init,
+            )
+            self.thermo_residual_proj = nn.Linear(self.thermo_aux_dim, mlp_input_dim, bias=False)
+            if self.thermo_residual_init_std and self.thermo_residual_init_std > 0:
+                nn.init.normal_(self.thermo_residual_proj.weight, mean=0.0, std=self.thermo_residual_init_std)
+                print(f"[INFO] ★ 热力学残差投影非零初始化: std={self.thermo_residual_init_std}")
+            else:
+                nn.init.zeros_(self.thermo_residual_proj.weight)
+            print(f"[INFO] ★ 热力学+口袋能量辅助分支已创建(残差注入): dg+pocket(4) → aux={self.thermo_aux_dim} → +{mlp_input_dim}")
+        else:
+            self.thermo_aux = None
+            self.thermo_residual_proj = None
+
         print(f"[INFO] MLP 输入特征维度: {mlp_input_dim}")
 
         def _freeze_module(module, name):
@@ -708,7 +897,13 @@ class Boltz2AffinityFinetune(LightningModule):
                 temperature=1.0,
                 learnable_latent_affine=(not self.freeze_latent_affine),
                 learnable_temperature=(not self.freeze_ordinal_temperature),
+                target_cond_dim=(self.target_condition_dim if self.use_target_conditional_thresholds else 0),
+                n_targets=(len(self.primary_target_vocab) if self.use_target_conditional_thresholds else 0),
             )
+            if self.use_target_conditional_thresholds:
+                print(f"[INFO]   ★ 靶点条件化阈值: 启用, vocab={len(self.primary_target_vocab)}, dim={self.target_condition_dim}")
+            if self.latent_mixup_prob > 0:
+                print(f"[INFO]   ★ latent mixup: prob={self.latent_mixup_prob}, alpha={self.latent_mixup_alpha}, mid_only={self.latent_mixup_mid_only}, lowmid={self.latent_mixup_lowmid_boundary}, midhigh={self.latent_mixup_midhigh_boundary}, weight={self.latent_mixup_loss_weight}")
             if self.use_aux_3class_head:
                 hidden_dim_3 = max(16, self.bottleneck_dim)
                 self.merged3_head = nn.Sequential(
@@ -1042,7 +1237,11 @@ class Boltz2AffinityFinetune(LightningModule):
     # -----------------------------------------------------------------
     # Core forward
     # -----------------------------------------------------------------
-    def forward_with_precomputed(self, batch: Dict[str, torch.Tensor]) -> Dict[str, torch.Tensor]:
+    def forward_with_precomputed(
+        self,
+        batch: Dict[str, torch.Tensor],
+        mixup_plan: Optional[Dict[str, torch.Tensor]] = None,
+    ) -> Dict[str, torch.Tensor]:
         device = self.device
         self._intermediate_features = None
 
@@ -1098,8 +1297,19 @@ class Boltz2AffinityFinetune(LightningModule):
 
         # ---------- 特征提取 ----------
         if self.use_pair_decomposition and self.pair_decomposition is not None:
+            pl_contact_indices = batch.get("pl_contact_indices")
+            pl_contact_masks = batch.get("pl_contact_masks")
+            pl_contact_features = batch.get("pl_contact_features")
+            if self.use_interface_pl_pooling:
+                if pl_contact_indices is None or pl_contact_masks is None or pl_contact_features is None:
+                    raise ValueError("Chemical PL pooling requires verified contacts and chemical features")
+                pl_contact_indices = pl_contact_indices.to(device)
+                pl_contact_masks = pl_contact_masks.to(device)
+                pl_contact_features = pl_contact_features.to(device)
             features, attention_info = self.pair_decomposition(
                 z_affinity=z_affinity, mol_type=mol_type, iptm=iptm,
+                pl_contact_indices=pl_contact_indices, pl_contact_masks=pl_contact_masks,
+                pl_contact_features=pl_contact_features,
             )
         else:
             # Hook 提取
@@ -1256,6 +1466,39 @@ class Boltz2AffinityFinetune(LightningModule):
             pp_proj = self.pp_feature_proj(pp_features)
             features = torch.cat([features, pp_proj], dim=-1)
 
+        # ===== ★ 消融项 (1): 2D 辅助分支 =====
+        if self.use_2d_aux and self.two_dim_aux is not None:
+            fp_2d = batch.get("fp_2d", None)
+            if fp_2d is None:
+                fp_2d = torch.zeros(
+                    features.shape[0], self.fp_2d_dim, dtype=torch.float32, device=device
+                )
+            else:
+                fp_2d = fp_2d.to(device=device, dtype=torch.float32)
+                while fp_2d.dim() > 2:
+                    fp_2d = fp_2d.squeeze(0)
+                if fp_2d.dim() == 1:
+                    fp_2d = fp_2d.unsqueeze(0)
+            aux_target_idx = self._get_primary_target_indices(batch, features.shape[0], device)
+            aux_out = self.two_dim_aux(fp_2d, aux_target_idx)
+            features = features + self.two_dim_residual_proj(aux_out)
+
+        # ===== ★ 热力学 ΔG 辅助分支 =====
+        if self.use_thermo_aux and self.thermo_aux is not None:
+            dg = batch.get("dg_binding", None)
+            if dg is None:
+                dg = torch.zeros(
+                    features.shape[0], self.thermo_input_dim, dtype=torch.float32, device=device
+                )
+            else:
+                dg = dg.to(device=device, dtype=torch.float32)
+                while dg.dim() > 2:
+                    dg = dg.squeeze(0)
+                if dg.dim() == 1:
+                    dg = dg.unsqueeze(0)
+            thermo_out = self.thermo_aux(dg)
+            features = features + self.thermo_residual_proj(thermo_out)
+
         if self.use_target_conditioning_head and self.target_embedding is not None and self.target_condition_proj is not None:
             target_idx = self._get_primary_target_indices(batch, features.shape[0], device)
             target_emb = self.target_embedding(target_idx)
@@ -1268,7 +1511,13 @@ class Boltz2AffinityFinetune(LightningModule):
             raise RuntimeError(f"特征维度不正确: {features.shape}")
 
         if self.use_ordinal_regression and self.ordinal_head is not None:
-            ordinal_output = self.ordinal_head(features)
+            head_target_idx = None
+            if (
+                self.use_target_conditional_thresholds
+                and getattr(self.ordinal_head, "target_embedding", None) is not None
+            ):
+                head_target_idx = self._get_primary_target_indices(batch, features.shape[0], device)
+            ordinal_output = self.ordinal_head(features, target_idx=head_target_idx)
             result = {
                 "affinity_pred_value": ordinal_output["latent"],
                 "pred_class": ordinal_output["pred_class"],
@@ -1277,6 +1526,20 @@ class Boltz2AffinityFinetune(LightningModule):
                 "thresholds": ordinal_output["thresholds"],
                 "latent_raw": ordinal_output.get("latent_raw"),
             }
+            # ===== ★ 消融项 (2): latent mixup（特征层插值，软标签辅助损失）=====
+            if mixup_plan is not None and self.training:
+                lam = mixup_plan["lam"].to(device=device, dtype=torch.float32)
+                partner = mixup_plan["partner_idx"].to(device=device, dtype=torch.long)
+                soft_targets = mixup_plan["soft_target_class"].to(
+                    device=device, dtype=torch.float32
+                )
+                features_mixed = (
+                    lam.unsqueeze(1) * features + (1.0 - lam).unsqueeze(1) * features[partner]
+                )
+                mixed_out = self.ordinal_head(features_mixed, target_idx=head_target_idx)
+                result["mixup_probs"] = mixed_out["probs"]
+                result["mixup_soft_targets"] = soft_targets
+                result["mixup_mask"] = mixup_plan["mask"].to(device=device, dtype=torch.bool)
             if self.use_aux_3class_head and self.merged3_head is not None:
                 merged3_logits = self.merged3_head(features)
                 merged3_probs = F.softmax(merged3_logits, dim=-1)
@@ -1434,6 +1697,74 @@ class Boltz2AffinityFinetune(LightningModule):
             return self.stage1_regression_weight, self.stage1_ranking_weight
         return self.stage2_regression_weight, self.stage2_ranking_weight
 
+    # -----------------------------------------------------------------
+    # ★ 消融项 (2): latent mixup 计划（中类增强 / 边界扰动）
+    # -----------------------------------------------------------------
+    def _build_latent_mixup_plan(
+        self, target: torch.Tensor, batch: Optional[Dict[str, torch.Tensor]] = None
+    ) -> Optional[Dict[str, torch.Tensor]]:
+        if not self.use_ordinal_regression or self.latent_mixup_prob <= 0:
+            return None
+        if target.dim() == 0:
+            target = target.unsqueeze(0)
+        B = target.shape[0]
+        device = target.device
+        target_class = log_ic50_to_class(target, self.num_classes)
+        target_class_3 = self._to_three_class(target_class)
+        mid_mask = target_class_3 == 1
+        low_mask = target_class_3 == 0
+        high_mask = target_class_3 == 2
+        ikzf1_mask = torch.ones(B, dtype=torch.bool, device=device)
+        if batch is not None and self.latent_mixup_midhigh_boundary:
+            tidx = self._get_primary_target_indices(batch, B, device)
+            ik_idx = self._primary_target_to_index.get("IKZF1", 0)
+            if ik_idx > 0:
+                ikzf1_mask = tidx == ik_idx
+        if self.latent_mixup_midhigh_boundary:
+            rnd = torch.rand(B, device=device)
+            apply_mask = ((mid_mask | high_mask) & ikzf1_mask) & (rnd < self.latent_mixup_prob)
+        elif self.latent_mixup_lowmid_boundary:
+            rnd = torch.rand(B, device=device)
+            apply_mask = (low_mask | mid_mask) & (rnd < self.latent_mixup_prob)
+        elif self.latent_mixup_mid_only:
+            apply_mask = mid_mask
+        else:
+            rnd = torch.rand(B, device=device)
+            apply_mask = mid_mask | (rnd < self.latent_mixup_prob)
+        if not bool(apply_mask.any().item()):
+            return None
+        alpha = torch.tensor(self.latent_mixup_alpha, device=device)
+        lam = torch.distributions.Beta(alpha, alpha).sample((B,)).to(device)
+        lam = lam.clamp(0.15, 0.85)
+        partner = torch.randint(0, B, (B,), device=device)
+        if self.latent_mixup_midhigh_boundary:
+            mid_idx = torch.nonzero(mid_mask & apply_mask).flatten()
+            high_idx = torch.nonzero(high_mask & apply_mask).flatten()
+            if len(mid_idx) and len(high_idx):
+                for i in mid_idx.tolist():
+                    partner[i] = high_idx[torch.randint(0, len(high_idx), (1,))]
+                for i in high_idx.tolist():
+                    partner[i] = mid_idx[torch.randint(0, len(mid_idx), (1,))]
+        elif self.latent_mixup_lowmid_boundary:
+            low_idx = torch.nonzero(low_mask & apply_mask).flatten()
+            mid_idx = torch.nonzero(mid_mask & apply_mask).flatten()
+            if len(low_idx) and len(mid_idx):
+                for i in low_idx.tolist():
+                    partner[i] = mid_idx[torch.randint(0, len(mid_idx), (1,))]
+                for i in mid_idx.tolist():
+                    partner[i] = low_idx[torch.randint(0, len(low_idx), (1,))]
+        if B > 1:
+            self_idx = torch.arange(B, device=device)
+            partner = (partner + (partner == self_idx).long()) % B
+        onehot = F.one_hot(target_class, num_classes=self.num_classes).float()
+        soft = lam.unsqueeze(1) * onehot + (1.0 - lam).unsqueeze(1) * onehot[partner]
+        return {
+            "lam": lam,
+            "partner_idx": partner,
+            "soft_target_class": soft,
+            "mask": apply_mask,
+        }
+
     # =================================================================
     # training_step
     # =================================================================
@@ -1447,11 +1778,14 @@ class Boltz2AffinityFinetune(LightningModule):
             return None
 
         target = batch["target_affinity"].to(self.device).float().squeeze()
+        if target.dim() == 0:
+            target = target.unsqueeze(0)  # 单样本 batch: squeeze 后恢复 [1]（mixup 计划需要）
         if not torch.isfinite(target).all():
             return None
 
         with torch.set_grad_enabled(True):
-            out = self.forward_with_precomputed(batch)
+            mixup_plan = self._build_latent_mixup_plan(target, batch)
+            out = self.forward_with_precomputed(batch, mixup_plan=mixup_plan)
 
         pred = out.get("affinity_pred_value", None)
         if pred is None:
@@ -1540,6 +1874,24 @@ class Boltz2AffinityFinetune(LightningModule):
                         class_probs, target_class, class_weights=class_weights,
                         label_smoothing=self.label_smoothing,
                     )
+
+            # ===== ★ 消融项 (2): latent mixup 软标签辅助损失 =====
+            mixup_probs = out.get("mixup_probs", None)
+            if mixup_probs is not None and out.get("mixup_soft_targets") is not None:
+                mixup_mask = out.get("mixup_mask", None)
+                if mixup_mask is None:
+                    mixup_mask = torch.ones(
+                        mixup_probs.shape[0], dtype=torch.bool, device=mixup_probs.device
+                    )
+                mix_loss = soft_target_ce_loss(
+                    mixup_probs[mixup_mask],
+                    out["mixup_soft_targets"][mixup_mask],
+                    class_weights=class_weights,
+                    gamma=1.0,
+                )
+                loss = loss + self.latent_mixup_loss_weight * mix_loss
+                if batch_idx % 200 == 0:
+                    print(f"[MIXUP] Step {batch_idx}: applied={int(mixup_mask.sum().item())}/{mixup_probs.shape[0]}, loss={mix_loss.item():.4f}")
 
             if self.use_aux_3class_head and self.merged3_head is not None and self.aux_3class_loss_weight > 0:
                 merged3_logits = out.get("merged3_logits", None)
@@ -2206,26 +2558,21 @@ class Boltz2AffinityFinetune(LightningModule):
         ext_adapt_merged3_head_bacc = 0.0
         stage2_hybrid_monitor = 0.0
         if self.freeze_affinity_backbone:
-            ext_adapt_merged3_head_bacc = self._evaluate_ext_adapt_merged3_head_bacc()
-            if self.stage2_monitor_merged3_primary:
-                stage2_hybrid_monitor = 0.7 * ext_adapt_merged3_head_bacc + 0.3 * val_head_bacc_3
+            if self._ext_adapt_eval_loader is None:
+                # The legacy metric key is retained for checkpoint compatibility.
+                # With the unified split, only independent validation data selects Stage2.
+                stage2_hybrid_monitor = val_head_bacc_3 if self.stage2_monitor_merged3_primary else val_opt_bacc
+                print(f"[INFO] Stage2 validation-only monitor = {stage2_hybrid_monitor:.4f}")
             else:
-                stage2_hybrid_monitor = 0.6 * ext_adapt_merged3_head_bacc + 0.4 * val_opt_bacc
-            self.log("ext_adapt_merged3_head_balanced_acc", ext_adapt_merged3_head_bacc, prog_bar=True)
+                ext_adapt_merged3_head_bacc = self._evaluate_ext_adapt_merged3_head_bacc()
+                if self.stage2_monitor_merged3_primary:
+                    stage2_hybrid_monitor = 0.7 * ext_adapt_merged3_head_bacc + 0.3 * val_head_bacc_3
+                else:
+                    stage2_hybrid_monitor = 0.6 * ext_adapt_merged3_head_bacc + 0.4 * val_opt_bacc
+                self.log("ext_adapt_merged3_head_balanced_acc", ext_adapt_merged3_head_bacc, prog_bar=True)
+                print(f"[INFO] legacy external-adapt hybrid monitor = {stage2_hybrid_monitor:.4f}")
             self.log("stage2_hybrid_monitor", stage2_hybrid_monitor, prog_bar=True)
-            print(f"[INFO] ext_adapt 3类 HEAD Balanced Acc={ext_adapt_merged3_head_bacc:.2%}")
-            if self.stage2_monitor_merged3_primary:
-                print(
-                    f"[INFO] stage2 hybrid monitor = 0.7*ext_adapt_3class_head_bacc + "
-                    f"0.3*val_3class_head_bacc = {stage2_hybrid_monitor:.4f}"
-                )
-            else:
-                print(
-                    f"[INFO] stage2 hybrid monitor = 0.6*ext_adapt_3class_bacc + "
-                    f"0.4*val_6class_rethreshold_bacc = {stage2_hybrid_monitor:.4f}"
-                )
-
-        # 最佳 epoch：第二阶段按 hybrid monitor，第一阶段按 val_r
+        # 最佳 epoch：与 ModelCheckpoint 一致；Stage2 验证指标，Stage1 val_r。
         if self.use_ordinal_regression:
             monitor_score = stage2_hybrid_monitor if self.freeze_affinity_backbone else r_val
             if monitor_score > self._best_monitor_score:
@@ -3374,7 +3721,78 @@ class Boltz2AffinityFinetune(LightningModule):
     # =================================================================
     # ★ Optimizer: CosineAnnealingWarmRestarts
     # =================================================================
+    def _load_2d_pretrained(self, path: str):
+        """warmstart TwoDimAux.fp_proj from a pretrained 2D encoder checkpoint (Stage A).
+
+        注意：save_hyperparameters 会把 two_dim_pretrained_ckpt 存进 hparams，评估脚本经
+        load_from_checkpoint 重建模型时会再次走到这里；此时完整 state_dict 随后会覆盖 fp_proj，
+        故此处若路径缺失只警告不抛异常，避免评估无谓崩溃。
+        """
+        if not path or not os.path.exists(path):
+            print(f"[WARN] ★ 2D 编码器预训练 checkpoint 不存在，跳过 warmstart（完整 state_dict 会覆盖）: {path}")
+            return
+        ckpt = torch.load(path, map_location="cpu", weights_only=False)
+        sd = ckpt.get("fp_proj_state_dict", ckpt)
+        if not sd:
+            print(f"[WARN] ★ 2D 预训练 checkpoint 无 fp_proj_state_dict，跳过: {path}")
+            return
+        # 兼容两种 key: 直接 "0.weight" 或带 "fp_proj." 前缀
+        if all(str(k).startswith("fp_proj.") for k in sd):
+            sd = {str(k)[len("fp_proj."):]: v for k, v in sd.items()}
+        missing, unexpected = self.two_dim_aux.fp_proj.load_state_dict(sd, strict=True)
+        print(f"[INFO] ★ 2D 编码器预训练权重已加载: {path} (missing={len(missing)}, unexpected={len(unexpected)})")
+        if self.two_dim_freeze_encoder:
+            for p in self.two_dim_aux.fp_proj.parameters():
+                p.requires_grad = False
+            n = sum(p.numel() for p in self.two_dim_aux.fp_proj.parameters())
+            print(f"[INFO] ★ 2D 编码器已冻结 fp_proj ({n:,} 参数)")
+
     def configure_optimizers(self):
+        # ★ 隔离训练模式（真正训练 ΔG 分支）：只训 thermo_aux+残差投影（分支高 lr）+ 序数头（基础 lr），
+        #   主干/特征聚合/靶点条件化等其余参数全部冻结 → 信号只能通过分支学出来
+        if getattr(self, "thermo_isolated_train", False):
+            branch_params = []
+            if getattr(self, "thermo_aux", None) is not None:
+                branch_params.extend([p for p in self.thermo_aux.parameters() if p.requires_grad])
+            if getattr(self, "thermo_residual_proj", None) is not None:
+                branch_params.extend([p for p in self.thermo_residual_proj.parameters() if p.requires_grad])
+            head_params = []
+            if self.use_ordinal_regression and self.ordinal_head is not None:
+                head_params.extend([p for p in self.ordinal_head.parameters() if p.requires_grad])
+                if self.use_aux_3class_head and self.merged3_head is not None:
+                    head_params.extend([p for p in self.merged3_head.parameters() if p.requires_grad])
+            if not branch_params:
+                raise ValueError("thermo_isolated_train 但无 thermo 分支参数（需 --use_thermo_aux）")
+            branch_lr = float(getattr(self, "thermo_branch_lr", 1e-3) or 1e-3)
+            n_b = sum(p.numel() for p in branch_params)
+            n_h = sum(p.numel() for p in head_params)
+            print(f"[OPTIMIZER] ★ thermo 隔离训练: 分支 {n_b:,} 参数 lr={branch_lr:.2g} | "
+                  f"头 {n_h:,} 参数 lr={self.lr:.2g} | 其余全部冻结")
+            optimizer = torch.optim.AdamW(
+                [
+                    {"params": branch_params, "lr": branch_lr},
+                    {"params": head_params, "lr": self.lr},
+                ],
+                weight_decay=self.weight_decay,
+                eps=1e-8,
+                betas=(0.9, 0.999),
+            )
+            from torch.optim.lr_scheduler import CosineAnnealingWarmRestarts
+            scheduler = CosineAnnealingWarmRestarts(
+                optimizer,
+                T_0=self.cosine_T_max,
+                T_mult=2,
+                eta_min=self.cosine_eta_min,
+            )
+            return {
+                "optimizer": optimizer,
+                "lr_scheduler": {
+                    "scheduler": scheduler,
+                    "interval": "epoch",
+                    "frequency": 1,
+                },
+            }
+
         trainable_params = []
 
         if hasattr(self, 'pair_decomposition') and self.pair_decomposition is not None:
@@ -3409,6 +3827,16 @@ class Boltz2AffinityFinetune(LightningModule):
             trainable_params.extend([p for p in self.pp_feature_proj.parameters() if p.requires_grad])
         if getattr(self, "pp_quality_head", None) is not None:
             trainable_params.extend([p for p in self.pp_quality_head.parameters() if p.requires_grad])
+        # ★ 消融项 (1): 2D 辅助分支必须进入优化器（否则 gate 恒为零、arm_z2d 退化为 arm_z）
+        if getattr(self, "two_dim_aux", None) is not None:
+            trainable_params.extend([p for p in self.two_dim_aux.parameters() if p.requires_grad])
+        if getattr(self, "two_dim_residual_proj", None) is not None:
+            trainable_params.extend([p for p in self.two_dim_residual_proj.parameters() if p.requires_grad])
+        # ★ 热力学 ΔG 辅助分支
+        if getattr(self, "thermo_aux", None) is not None:
+            trainable_params.extend([p for p in self.thermo_aux.parameters() if p.requires_grad])
+        if getattr(self, "thermo_residual_proj", None) is not None:
+            trainable_params.extend([p for p in self.thermo_residual_proj.parameters() if p.requires_grad])
 
         if self._fallback_proj is not None:
             trainable_params.extend([p for p in self._fallback_proj.parameters() if p.requires_grad])
@@ -3418,8 +3846,41 @@ class Boltz2AffinityFinetune(LightningModule):
         total = sum(p.numel() for p in trainable_params)
         print(f"[OPTIMIZER] 总可训练参数: {total:,}")
 
+        # ★ 协同训练：thermo 分支独立高 lr 参数组（thermo_branch_lr>0 且 ≠ 基础 lr 时生效，
+        #   否则行为与旧版完全一致）。主干 adapters/头等其余可训练参数仍用基础 lr。
+        thermo_branch_lr = float(getattr(self, "thermo_branch_lr", 0.0) or 0.0)
+        thermo_group = []
+        if getattr(self, "thermo_aux", None) is not None:
+            thermo_group.extend([p for p in self.thermo_aux.parameters() if p.requires_grad])
+        if getattr(self, "thermo_residual_proj", None) is not None:
+            thermo_group.extend([p for p in self.thermo_residual_proj.parameters() if p.requires_grad])
+        thermo_ids = {id(p) for p in thermo_group}
+        thermo_split = bool(thermo_ids) and thermo_branch_lr > 0 and thermo_branch_lr != float(self.lr)
+        if thermo_split:
+            base_list = [p for p in trainable_params if id(p) not in thermo_ids]
+            print(f"[OPTIMIZER] thermo 协同: 分支参数组 {sum(p.numel() for p in thermo_group):,} lr={thermo_branch_lr:.2g} "
+                  f"| 其余可训练 {sum(p.numel() for p in base_list):,} lr={self.lr:.2g}")
+        else:
+            base_list = trainable_params
+            thermo_group = []
+
+        if self.use_interface_pl_pooling and self.pair_decomposition is not None:
+            chemical_params = [p for name, p in self.pair_decomposition.named_parameters()
+                               if name.startswith("local_pl_") and p.requires_grad]
+            chemical_ids = {id(p) for p in chemical_params}
+            base_params = [p for p in base_list if id(p) not in chemical_ids]
+            chemical_lr = min(float(self.lr) * 50.0, 1e-3)
+            print(f"[OPTIMIZER] chemical contact pooling: {sum(p.numel() for p in chemical_params)} parameters, lr={chemical_lr:.2g}; shared lr={self.lr:.2g}")
+            optimizer_params = [
+                {"params": base_params, "lr": self.lr},
+                {"params": chemical_params, "lr": chemical_lr},
+            ]
+        else:
+            optimizer_params = [{"params": base_list, "lr": self.lr}]
+        if thermo_split:
+            optimizer_params.append({"params": thermo_group, "lr": thermo_branch_lr})
         optimizer = torch.optim.AdamW(
-            trainable_params,
+            optimizer_params,
             lr=self.lr,
             weight_decay=self.weight_decay,
             eps=1e-8,

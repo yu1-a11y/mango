@@ -27,14 +27,14 @@ from torch.utils.data import (
 from sklearn.model_selection import train_test_split, StratifiedKFold
 from pytorch_lightning import Trainer, seed_everything
 from pytorch_lightning.callbacks import (
-    ModelCheckpoint, LearningRateMonitor, EarlyStopping,
+    Callback, ModelCheckpoint, LearningRateMonitor,
     StochasticWeightAveraging,
 )
 from pytorch_lightning.loggers import TensorBoardLogger
 
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
-from affinity_dataset import PrecomputedAffinityDataset, _normalize_id, LOG_IC50_TO_CLASS
+from affinity_dataset import PrecomputedAffinityDataset, _normalize_id, LOG_IC50_TO_CLASS, rich_fp_dim
 from affinity_finetuner import Boltz2AffinityFinetune
 from modules.utils import log_ic50_to_class
 
@@ -51,8 +51,100 @@ warnings.filterwarnings(
 )
 
 
+class DualMetricEarlyStopping(Callback):
+    """Stop only when both validation accuracy and correlation stagnate."""
+
+    def __init__(self, patience=25, min_delta=0.005, verbose=True, monitor=None):
+        super().__init__()
+        self.patience = int(patience)
+        self.min_delta = float(min_delta)
+        self.verbose = bool(verbose)
+        self.monitor = monitor
+        self.monitor_best = None
+        self.best = {"val_accuracy": None, "val_r": None}
+        self.wait_count = 0
+        self.stopped_epoch = 0
+
+    def on_validation_end(self, trainer, pl_module):
+        if trainer.sanity_checking:
+            return
+
+        metrics = trainer.callback_metrics
+        if self.monitor is not None:
+            value = metrics.get(self.monitor)
+            if value is None:
+                return
+            value = float(value.detach().cpu().item() if torch.is_tensor(value) else value)
+            if not np.isfinite(value):
+                return
+            improved = self.monitor_best is None or value > self.monitor_best + self.min_delta
+            if improved:
+                self.monitor_best = value
+                self.wait_count = 0
+            else:
+                self.wait_count += 1
+            if self.verbose and getattr(trainer, "is_global_zero", True):
+                print(
+                    "[MONITOR-EARLY-STOP] "
+                    f"epoch={trainer.current_epoch}, {self.monitor}={value:.4f}, "
+                    f"improved={improved}, wait={self.wait_count}/{self.patience}"
+                )
+            if self.wait_count >= self.patience:
+                trainer.should_stop = True
+                self.stopped_epoch = trainer.current_epoch
+                if self.verbose and getattr(trainer, "is_global_zero", True):
+                    print(
+                        f"[MONITOR-EARLY-STOP] stopping: {self.monitor} "
+                        f"did not improve for {self.patience} validation epochs"
+                    )
+            return
+
+        current = {}
+        for name in ("val_accuracy", "val_r"):
+            value = metrics.get(name)
+            if value is None:
+                return
+            value = float(value.detach().cpu().item() if torch.is_tensor(value) else value)
+            if not np.isfinite(value):
+                return
+            current[name] = value
+
+        improved = {}
+        for name, value in current.items():
+            previous = self.best[name]
+            improved[name] = previous is None or value > previous + self.min_delta
+            if improved[name]:
+                self.best[name] = value
+
+        if any(improved.values()):
+            self.wait_count = 0
+        else:
+            self.wait_count += 1
+
+        if self.verbose and getattr(trainer, "is_global_zero", True):
+            print(
+                "[DUAL-EARLY-STOP] "
+                f"epoch={trainer.current_epoch}, "
+                f"val_accuracy={current['val_accuracy']:.4f}, "
+                f"val_r={current['val_r']:.4f}, "
+                f"improved_accuracy={improved['val_accuracy']}, "
+                f"improved_r={improved['val_r']}, "
+                f"wait={self.wait_count}/{self.patience}"
+            )
+
+        if self.wait_count >= self.patience:
+            trainer.should_stop = True
+            self.stopped_epoch = trainer.current_epoch
+            if self.verbose and getattr(trainer, "is_global_zero", True):
+                print(
+                    "[DUAL-EARLY-STOP] stopping: val_accuracy and val_r "
+                    f"both stagnated for {self.patience} validation epochs"
+                )
+
+
 # =====================================================================
 # collate
+# dual early stopping is defined below
 # =====================================================================
 def collate_variable_length(batch):
     """自定义 collate：处理变长序列，padding 对齐"""
@@ -445,11 +537,17 @@ def _resolve_dataset_sample_meta(dataset, idx: int):
         break
     target_name = ""
     target_class3 = 0
+    rid = ""
     if hasattr(current, "get_primary_target_for_index"):
         target_name = str(current.get_primary_target_for_index(cur_idx)).strip()
     if hasattr(current, "get_target_class3_for_index"):
         target_class3 = int(current.get_target_class3_for_index(cur_idx))
-    return target_name, target_class3
+    if hasattr(current, "get_normalized_id_for_index"):
+        rid = str(current.get_normalized_id_for_index(cur_idx))
+    return target_name, target_class3, rid
+
+
+STRONG_POCKET_L0_IDS = {"255", "256", "257", "292", "298", "300"}
 
 
 def build_target_stratified_sampler(
@@ -460,15 +558,18 @@ def build_target_stratified_sampler(
     gspt1_high_boost: float = 1.2,
     ikzf1_high_boost: float = 1.8,
     ikzf1_mid_boost: float = 1.2,
+    gspt1_low_strong_pocket_boost: float = 1.0,
 ):
     base_sampler = build_weighted_sampler(dataset, sampler_power=sampler_power, min_weight_ratio=min_weight_ratio)
     weights = base_sampler.weights.clone().float()
     for i in range(len(dataset)):
-        target_name, target_class3 = _resolve_dataset_sample_meta(dataset, i)
+        target_name, target_class3, rid = _resolve_dataset_sample_meta(dataset, i)
         boost = 1.0
         if target_name == "GSPT1":
             if target_class3 == 0:
                 boost *= float(gspt1_low_boost)
+                if rid in STRONG_POCKET_L0_IDS:
+                    boost *= float(gspt1_low_strong_pocket_boost)
             elif target_class3 == 2:
                 boost *= float(gspt1_high_boost)
         elif target_name == "IKZF1":
@@ -1027,9 +1128,8 @@ def _run_kfold_training(dataset, n_folds, seed, num_classes, batch_size,
             filename="best-{epoch:02d}-{val_r:.4f}",
             save_top_k=1, mode="max", save_last=False,
         )
-        early_stop = EarlyStopping(
-            monitor="val_r", patience=early_stop_patience, mode="max", verbose=True,
-            min_delta=0.005,
+        early_stop = DualMetricEarlyStopping(
+            patience=early_stop_patience, min_delta=0.005, verbose=True,
         )
         cbs = [ckpt_cb, early_stop, LearningRateMonitor(logging_interval="step")]
         if use_swa:
@@ -1802,6 +1902,7 @@ def train_affinity_model(
     use_iptm: bool = True,
     pair_branch_mode: str = "all",
     pair_branch_pp_residual_weight: float = 1.0,
+    use_interface_pl_pooling: bool = False,
     ext_test_embeddings_dir: str = None,
     ext_test_target_dir: str = None,
     ext_test_labels_file: str = None,
@@ -1898,6 +1999,7 @@ def train_affinity_model(
     target_mid_low_loss_weight: float = 0.0,
     use_target_stratified_sampler: bool = False,
     gspt1_low_sampler_boost: float = 2.0,
+    gspt1_low_strong_pocket_sampler_boost: float = 1.0,
     gspt1_high_sampler_boost: float = 1.2,
     ikzf1_high_sampler_boost: float = 1.8,
     ikzf1_mid_sampler_boost: float = 1.2,
@@ -1908,6 +2010,32 @@ def train_affinity_model(
     disable_validation_rethreshold: bool = False,
     disable_posthoc_threshold_optimization: bool = False,
     stage2_monitor_merged3_primary: bool = False,
+    # ★ 消融项 (1)(2)
+    use_2d_aux: bool = False,
+    use_rich_2d: bool = False,
+    fp_2d_dim: int = 2048,
+    fp_aux_dim: int = 64,
+    two_dim_gate_init: float = -10.0,
+    two_dim_pretrained_ckpt: str = None,
+    two_dim_freeze_encoder: bool = True,
+    two_dim_residual_init_std: float = 0.0,
+    # ★ 热力学 ΔG 辅助分支
+    use_thermo_aux: bool = False,
+    thermo_aux_dim: int = 32,
+    thermo_gate_init: float = -10.0,
+    thermo_residual_init_std: float = 0.0,
+    thermo_isolated_train: bool = False,
+    thermo_branch_lr: float = 1e-3,
+    thermo_feature_file: str = None,
+    use_target_conditional_thresholds: bool = False,
+    latent_mixup_prob: float = 0.0,
+    latent_mixup_alpha: float = 0.4,
+    latent_mixup_mid_only: bool = True,
+    latent_mixup_lowmid_boundary: bool = False,
+    latent_mixup_midhigh_boundary: bool = False,
+    latent_mixup_loss_weight: float = 0.5,
+    evaluate_test: bool = True,
+    require_complete_dataset: bool = False,
     posttrain_eval_test_results_root: str = None,
     posttrain_eval_test1_results_root: str = None,
     posttrain_eval_excel: str = None,
@@ -1917,6 +2045,7 @@ def train_affinity_model(
     os.environ['PYTORCH_CUDA_ALLOC_CONF'] = 'expandable_segments:True'
 
     # ===== 加载数据集 =====
+    dataset_target_vocab = _collect_primary_target_vocab(labels_file, ext_test_labels_file)
     dataset = PrecomputedAffinityDataset(
         embeddings_dir=embeddings_dir,
         target_dir=target_dir,
@@ -1924,10 +2053,29 @@ def train_affinity_model(
         require_labels=True,
         verbose=True,
         use_pp_quality_features=use_pp_quality_features,
+        use_2d_features=use_2d_aux,
+        use_thermo_features=use_thermo_aux,
+        thermo_feature_file=thermo_feature_file,
+        primary_target_vocab=dataset_target_vocab if use_2d_aux else None,
+        rich_2d=use_rich_2d,
     )
     if len(dataset) == 0:
         raise RuntimeError("No samples found in dataset.")
 
+    # 富化学表征启用时，2D 分支输入维度跟随 dataset 实际维度（Morgan+MACCS+理化）
+    if use_rich_2d:
+        assert dataset.fp_size == rich_fp_dim(), f"富表征维度不一致: {dataset.fp_size} != {rich_fp_dim()}"
+        fp_2d_dim = dataset.fp_size
+
+    if require_complete_dataset:
+        actual_ids = [_normalize_id(rid) for rid in dataset.record_ids]
+        expected_ids = set(dataset.labels)
+        if len(actual_ids) != len(set(actual_ids)) or set(actual_ids) != expected_ids:
+            raise RuntimeError(f"Prepared dataset changed or contains invalid arrays: missing={sorted(expected_ids-set(actual_ids))}, extra={sorted(set(actual_ids)-expected_ids)}")
+        if ext_test_embeddings_dir or enable_mixed_training or exclude_primary_targets:
+            raise ValueError("Unified dataset must not use external data, mixed training or target exclusions")
+        if not use_predefined_split or any(dataset.predefined_splits.get(rid) not in {'train','val','test'} for rid in actual_ids):
+            raise ValueError("Unified dataset requires a complete fixed CSV split")
     print(f"[INFO] 总数据集大小: {len(dataset)}")
     if hasattr(dataset, 'labels') and len(dataset.labels) > 0:
         lv = list(dataset.labels.values())
@@ -1969,6 +2117,8 @@ def train_affinity_model(
         print(f"[FILTER] 训练/验证将排除 PrimaryTarget: {sorted(excluded_primary_targets)}")
 
     # ===== ★ K-Fold 交叉验证 + 阈值集成 =====
+    if use_kfold and use_interface_pl_pooling:
+        raise ValueError("Interface PL pooling is not implemented for K-fold training")
     if use_kfold and use_ordinal_regression:
         if excluded_primary_targets:
             print("[FILTER][KFold] K-Fold 模式下会先在全数据上排除指定 PrimaryTarget")
@@ -2165,6 +2315,7 @@ def train_affinity_model(
             sampler_power=sampler_power,
             min_weight_ratio=sampler_min_weight_ratio,
             gspt1_low_boost=gspt1_low_sampler_boost,
+            gspt1_low_strong_pocket_boost=gspt1_low_strong_pocket_sampler_boost,
             gspt1_high_boost=gspt1_high_sampler_boost,
             ikzf1_high_boost=ikzf1_high_sampler_boost,
             ikzf1_mid_boost=ikzf1_mid_sampler_boost,
@@ -2268,6 +2419,7 @@ def train_affinity_model(
         use_iptm=use_iptm,
         pair_branch_mode=pair_branch_mode,
         pair_branch_pp_residual_weight=pair_branch_pp_residual_weight,
+        use_interface_pl_pooling=use_interface_pl_pooling,
         use_ordinal_regression=use_ordinal_regression,
         num_classes=num_classes,
         class_weights=parsed_class_weights,
@@ -2297,6 +2449,28 @@ def train_affinity_model(
         pp_feature_proj_dim=pp_feature_proj_dim,
         use_pp_quality_aux_head=use_pp_quality_aux_head,
         pp_quality_aux_loss_weight=pp_quality_aux_loss_weight,
+        # ★ 消融项 (1)(2)
+        use_2d_aux=use_2d_aux,
+        fp_2d_dim=fp_2d_dim,
+        fp_aux_dim=fp_aux_dim,
+        two_dim_gate_init=two_dim_gate_init,
+        two_dim_pretrained_ckpt=two_dim_pretrained_ckpt,
+        two_dim_freeze_encoder=two_dim_freeze_encoder,
+        two_dim_residual_init_std=two_dim_residual_init_std,
+        # ★ 热力学 ΔG 辅助分支
+        use_thermo_aux=use_thermo_aux,
+        thermo_aux_dim=thermo_aux_dim,
+        thermo_gate_init=thermo_gate_init,
+        thermo_residual_init_std=thermo_residual_init_std,
+        thermo_isolated_train=thermo_isolated_train,
+        thermo_branch_lr=thermo_branch_lr,
+        use_target_conditional_thresholds=use_target_conditional_thresholds,
+        latent_mixup_prob=latent_mixup_prob,
+        latent_mixup_alpha=latent_mixup_alpha,
+        latent_mixup_mid_only=latent_mixup_mid_only,
+        latent_mixup_lowmid_boundary=latent_mixup_lowmid_boundary,
+        latent_mixup_midhigh_boundary=latent_mixup_midhigh_boundary,
+        latent_mixup_loss_weight=latent_mixup_loss_weight,
         # ★ PartB
         inter_class_margin=inter_class_margin,
         margin_loss_weight=margin_loss_weight,
@@ -2353,15 +2527,20 @@ def train_affinity_model(
     monitor_metric = "stage2_hybrid_monitor" if is_stage2_head_only else "val_r"
     monitor_filename = "best-{epoch:02d}-{stage2_hybrid_monitor:.4f}" if is_stage2_head_only else "best-{epoch:02d}-{val_r:.4f}"
     monitor_delta = 0.001 if is_stage2_head_only else 0.005
-    print(f"[INFO] checkpoint/early-stop 监控指标: {monitor_metric}")
+    print(f"[INFO] checkpoint 监控指标: {monitor_metric}")
+    early_stop_metric = monitor_metric if is_stage2_head_only else "val_accuracy + val_r"
+    print(
+        f"[INFO] early-stop 监控指标: {early_stop_metric} "
+        f"(patience={early_stop_patience}, min_delta={monitor_delta})"
+    )
     ckpt_callback = ModelCheckpoint(
         monitor=monitor_metric, dirpath=output_dir,
         filename=monitor_filename,
         save_top_k=3, mode="max", save_last=True,
     )
-    early_stop = EarlyStopping(
-        monitor=monitor_metric, patience=early_stop_patience, mode="max", verbose=True,
-        min_delta=monitor_delta,
+    early_stop = DualMetricEarlyStopping(
+        patience=early_stop_patience, min_delta=monitor_delta, verbose=True,
+        monitor=monitor_metric if is_stage2_head_only else None,
     )
 
     callbacks_list = [ckpt_callback, early_stop, LearningRateMonitor(logging_interval="step")]
@@ -2397,6 +2576,14 @@ def train_affinity_model(
         state_dict = ckpt.get('state_dict', ckpt)
         missing, unexpected = model.load_state_dict(state_dict, strict=False)
         print(f"[INFO] stage2 权重加载完成: missing={len(missing)}, unexpected={len(unexpected)}")
+        # New chemical attention parameters consume RNG during construction.
+        # Reset it after loading so both arms receive the same sampler/dropout stream.
+        import random
+        random.seed(seed)
+        np.random.seed(seed)
+        torch.manual_seed(seed)
+        if torch.cuda.is_available():
+            torch.cuda.manual_seed_all(seed)
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
 
@@ -2411,16 +2598,25 @@ def train_affinity_model(
         print("[INFO] 训练完成！")
         best_path = ckpt_callback.best_model_path
 
+    if best_path:
+        best_info = {"path": str(Path(best_path).resolve()), "monitor": monitor_metric,
+                     "score": float(ckpt_callback.best_model_score) if ckpt_callback.best_model_score is not None else None,
+                     "labels_file": str(Path(labels_file).resolve())}
+        Path(output_dir, "best_checkpoint.json").write_text(json.dumps(best_info, ensure_ascii=False, indent=2))
+    if not evaluate_test:
+        print("[INFO] 本阶段仅训练和验证；固定测试集留到 Stage2 完成后评估。")
+        return
+
     # ===== 测试 =====
-    print(f"\n[INFO] 内部测试集评估...")
+    print(f"\n[INFO] 固定测试集评估...")
     if eval_only_ckpt:
-        model._test_run_name = "internal_test"
+        model._test_run_name = "test" if require_complete_dataset else "internal_test"
         trainer.test(model, test_loader)
     elif best_path and os.path.exists(best_path):
-        model._test_run_name = "internal_test"
+        model._test_run_name = "test" if require_complete_dataset else "internal_test"
         trainer.test(model, test_loader, ckpt_path=best_path)
     else:
-        model._test_run_name = "internal_test"
+        model._test_run_name = "test" if require_complete_dataset else "internal_test"
         trainer.test(model, test_loader)
 
     # ===== 外部测试集 =====
@@ -2486,6 +2682,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Boltz2 亲和力微调训练脚本")
 
     # 原有参数
+    parser.add_argument("--evaluate_test", type=lambda x: x.lower() == 'true', default=True,
+                        help="Only evaluate the fixed test set after the final stage")
+    parser.add_argument("--require_complete_dataset", type=lambda x: x.lower() == 'true', default=False,
+                        help="Fail if the prepared unified dataset loses or duplicates any labelled record")
     parser.add_argument("--embeddings_dir", required=True)
     parser.add_argument("--target_dir", required=True)
     parser.add_argument("--labels_file", required=True)
@@ -2512,6 +2712,8 @@ if __name__ == "__main__":
                         help="pair decomposition 分支模式")
     parser.add_argument("--pair_branch_pp_residual_weight", type=float, default=1.0,
                         help="PL 主导模式下 PP 弱残差权重")
+    parser.add_argument("--use_interface_pl_pooling", type=lambda x: x.lower() == 'true', default=False,
+                        help="按 CRBN/靶蛋白分开汇聚已核准 6 Å 接触的 PL z")
     parser.add_argument("--ext_test_embeddings_dir", type=str, default=None)
     parser.add_argument("--ext_test_target_dir", type=str, default=None)
     parser.add_argument("--ext_test_labels_file", type=str, default=None)
@@ -2684,6 +2886,8 @@ if __name__ == "__main__":
                         help="是否启用 GSPT1/IKZF1 靶点分层采样器")
     parser.add_argument("--gspt1_low_sampler_boost", type=float, default=2.0,
                         help="GSPT1 低活性采样增强倍数")
+    parser.add_argument("--gspt1_low_strong_pocket_sampler_boost", type=float, default=1.0,
+                        help="GSPT1 强口袋低类子群(255,256,257,292,298,300)额外采样增强")
     parser.add_argument("--gspt1_high_sampler_boost", type=float, default=1.2,
                         help="GSPT1 高活性采样增强倍数")
     parser.add_argument("--ikzf1_high_sampler_boost", type=float, default=1.8,
@@ -2704,6 +2908,50 @@ if __name__ == "__main__":
                         help="关闭训练后与 external adapt 的复杂阈值优化")
     parser.add_argument("--stage2_monitor_merged3_primary", type=lambda x: x.lower() == 'true', default=False,
                         help="Stage2 以 merged-3 head 指标为主监控，而不是依赖 6 类重阈值")
+    parser.add_argument("--use_2d_aux", type=lambda x: x.lower() == 'true', default=False,
+                        help="★消融(1): 启用 2D Morgan 指纹辅助分支")
+    parser.add_argument("--use_rich_2d", type=lambda x: x.lower() == 'true', default=False,
+                        help="★方向1特征增强: 启用富化学表征(Morgan+MACCS+理化描述符)")
+    parser.add_argument("--fp_2d_dim", type=int, default=2048,
+                        help="★消融(1): Morgan 指纹维度")
+    parser.add_argument("--fp_aux_dim", type=int, default=64,
+                        help="★消融(1): 2D 辅助分支输出维度")
+    parser.add_argument("--use_target_conditional_thresholds", type=lambda x: x.lower() == 'true', default=False,
+                        help="★消融(2): 启用靶点条件化有序回归阈值")
+    parser.add_argument("--two_dim_gate_init", type=float, default=-10.0,
+                        help="★消融(1): 2D 分支门控 logit 初值（-10≈零; -4≈1.8%% 开局贡献）")
+    parser.add_argument("--two_dim_pretrained_ckpt", type=str, default=None,
+                        help="★预训练注入: 预训练 2D 编码器 checkpoint（warmstart fp_proj）")
+    parser.add_argument("--two_dim_freeze_encoder", type=lambda x: x.lower() == 'true', default=True,
+                        help="★预训练注入: 冻结 warmstart 后的 fp_proj")
+    parser.add_argument("--two_dim_residual_init_std", type=float, default=0.0,
+                        help="★预训练注入: 残差投影初始化 std（0=零初始化; >0=小随机）")
+    parser.add_argument("--use_thermo_aux", type=lambda x: x.lower() == 'true', default=False,
+                        help="★热力学: 启用单点 MM-GBSA ΔG 辅助分支（残差注入）")
+    parser.add_argument("--thermo_aux_dim", type=int, default=32,
+                        help="★热力学: ΔG 辅助分支隐维")
+    parser.add_argument("--thermo_gate_init", type=float, default=-10.0,
+                        help="★热力学: ΔG 分支门控 logit 初值（-10≈零; 0≈0.5 open）")
+    parser.add_argument("--thermo_residual_init_std", type=float, default=0.0,
+                        help="★热力学: 残差投影初始化 std（0=零初始化; >0=open 注入）")
+    parser.add_argument("--thermo_isolated_train", type=lambda x: x.lower() == 'true', default=False,
+                        help="★热力学: 隔离训练（只训 ΔG 分支+序数头，其余冻结，真正学分支）")
+    parser.add_argument("--thermo_branch_lr", type=float, default=1e-3,
+                        help="★热力学: 隔离训练模式下分支专属 lr（头仍用基础 lr）")
+    parser.add_argument("--thermo_feature_file", type=str, default=None,
+                        help="★热力学: 单点 MM-GBSA 特征 CSV 路径（列 rid,dg_std,has_thermo）")
+    parser.add_argument("--latent_mixup_prob", type=float, default=0.0,
+                        help="★消融(2): latent mixup 概率（mid-only 时对中类恒为1）")
+    parser.add_argument("--latent_mixup_alpha", type=float, default=0.4,
+                        help="★消融(2): latent mixup Beta 分布参数 alpha")
+    parser.add_argument("--latent_mixup_mid_only", type=lambda x: x.lower() == 'true', default=True,
+                        help="★消融(2): mixup 仅应用于 3 类中活性样本")
+    parser.add_argument("--latent_mixup_lowmid_boundary", type=lambda x: x.lower() == 'true', default=False,
+                        help="★A+B: 低/中边界交叉 mixup（增密决策带）")
+    parser.add_argument("--latent_mixup_midhigh_boundary", type=lambda x: x.lower() == 'true', default=False,
+                        help="★zt9: 中/高边界交叉 mixup（IKZF1 限定）")
+    parser.add_argument("--latent_mixup_loss_weight", type=float, default=0.5,
+                        help="★消融(2): latent mixup 损失权重")
     parser.add_argument("--posttrain_eval_test_results_root", type=str, default=None,
                         help="训练后自动评估的 GSPT1 测试 results_root 目录")
     parser.add_argument("--posttrain_eval_test1_results_root", type=str, default=None,

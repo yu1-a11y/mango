@@ -29,6 +29,7 @@ class PairDecompositionModule(nn.Module):
         use_iptm: bool = True,
         pair_branch_mode: str = "all",
         pair_branch_pp_residual_weight: float = 1.0,
+        use_interface_pl_pooling: bool = False,
     ):
         super().__init__()
         self.input_dim = input_dim
@@ -36,6 +37,7 @@ class PairDecompositionModule(nn.Module):
         self.use_iptm = use_iptm
         self.pair_branch_mode = str(pair_branch_mode).strip().lower()
         self.pair_branch_pp_residual_weight = float(pair_branch_pp_residual_weight)
+        self.use_interface_pl_pooling = bool(use_interface_pl_pooling)
         if self.pair_branch_mode not in {"all", "pl_only", "pl_dominant_pp_residual"}:
             raise ValueError(f"Unsupported pair_branch_mode: {pair_branch_mode}")
         if self.pair_branch_pp_residual_weight < 0:
@@ -61,6 +63,19 @@ class PairDecompositionModule(nn.Module):
             nn.LayerNorm(output_dim),
         )
         self._init_weights()
+
+        if self.use_interface_pl_pooling:
+            # Chemical descriptors determine only attention over verified 6 A
+            # PL contacts. The pooled values and activity backbone remain z.
+            self.local_pl_norm = nn.LayerNorm(input_dim)
+            self.local_pl_score = nn.ModuleList([
+                nn.Sequential(nn.Linear(16, 16), nn.Tanh(), nn.Linear(16, 1))
+                for _ in range(2)
+            ])
+            # Start with a visible but bounded 10% contact contribution.
+            # The earlier zero-gate pilot never activated this path enough
+            # to test the representation (best alpha was only 0.0006).
+            self.local_pl_gate = nn.Parameter(torch.tensor(0.5493061443340549))
 
         param_count = sum(p.numel() for p in self.parameters())
         print(
@@ -104,6 +119,9 @@ class PairDecompositionModule(nn.Module):
         z_affinity: torch.Tensor,
         mol_type: torch.Tensor,
         iptm: Optional[torch.Tensor] = None,
+        pl_contact_indices: Optional[torch.Tensor] = None,
+        pl_contact_masks: Optional[torch.Tensor] = None,
+        pl_contact_features: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
         """
         Args:
@@ -125,6 +143,37 @@ class PairDecompositionModule(nn.Module):
         feat_PP = torch.clamp(feat_PP, -100, 100)
         feat_PL = torch.clamp(feat_PL, -100, 100)
         feat_LP = torch.clamp(feat_LP, -100, 100)
+
+        if self.use_interface_pl_pooling:
+            if pl_contact_indices is None or pl_contact_masks is None or pl_contact_features is None:
+                raise ValueError("Chemical PL pooling requires validated contact indices, masks and features")
+            if (pl_contact_indices.ndim != 4 or pl_contact_indices.shape[1] != 2
+                    or pl_contact_indices.shape[-1] != 2
+                    or pl_contact_masks.shape != pl_contact_indices.shape[:3]
+                    or pl_contact_features.shape != (*pl_contact_masks.shape, 16)
+                    or pl_contact_indices.shape[0] != z_affinity.shape[0]):
+                raise ValueError("Chemical PL contact shape mismatch")
+            pair_index = pl_contact_indices.long()
+            valid = pl_contact_masks.bool()
+            if torch.any(pair_index[valid] < 0) or torch.any(pair_index[valid] >= z_affinity.shape[1]):
+                raise ValueError("Chemical PL contact token index out of range")
+            batch_index = torch.arange(z_affinity.shape[0], device=z_affinity.device)[:, None, None]
+            local_z = z_affinity[batch_index, pair_index[..., 0], pair_index[..., 1]]
+            local_z = self.local_pl_norm(local_z)
+            side_features = []
+            for side in (0, 1):
+                side_mask = valid[:, side]
+                # Only ligand atom chemistry (element, aromaticity, donor/acceptor,
+                # charge and local bond environment) determines contact weights.
+                scores = self.local_pl_score[side](pl_contact_features[:, side].float()).squeeze(-1)
+                scores = scores.masked_fill(~side_mask, -1e4)
+                weights = torch.softmax(scores, dim=-1) * side_mask
+                weights = weights / weights.sum(dim=-1, keepdim=True).clamp_min(1e-6)
+                side_features.append((local_z[:, side] * weights.unsqueeze(-1)).sum(dim=1))
+            side_present = valid.any(dim=-1).float()
+            local_pool = (side_features[0] + side_features[1]) / side_present.sum(dim=1, keepdim=True).clamp_min(1)
+            # The gate is capped at 20% so the old PL representation remains dominant.
+            feat_PL = feat_PL + (0.20 * torch.tanh(self.local_pl_gate)) * (local_pool - feat_PL)
 
         if self.pair_branch_mode == "pl_only":
             zero_feat = torch.zeros_like(feat_PL)
@@ -149,4 +198,7 @@ class PairDecompositionModule(nn.Module):
             "attn_PP": attn_PP, "attn_PL": attn_PL, "attn_LP": attn_LP,
             "mask_PP": mask_PP, "mask_PL": mask_PL, "mask_LP": mask_LP,
         }
+        if self.use_interface_pl_pooling:
+            attention_info["chemical_pl_gate"] = (0.20 * torch.tanh(self.local_pl_gate)).detach()
+            attention_info["interface_pl_contact_counts"] = pl_contact_masks.sum(dim=-1).detach()
         return output, attention_info

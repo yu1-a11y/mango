@@ -372,3 +372,36 @@ def multi_task_ordinal_loss(
 
     return losses
 
+
+
+# =====================================================================
+# 9. Mixup 软标签交叉熵（latent mixup 辅助损失，消融项 (2)）
+# =====================================================================
+def soft_target_ce_loss(
+    probs: torch.Tensor,
+    soft_targets: torch.Tensor,
+    class_weights: Optional[torch.Tensor] = None,
+    gamma: float = 0.0,
+) -> torch.Tensor:
+    """
+    Mixup 软标签交叉熵。
+
+    Args:
+        probs:  [B, K] 模型输出类别概率
+        soft_targets: [B, K] 混合软标签（每行和为 1）
+        class_weights: [K] 每类权重（与软标签内积作为样本权重）
+        gamma: 元素级 focal 调制系数（0 = 关闭）
+    Returns:
+        标量 loss
+    """
+    B, K = probs.shape
+    device = probs.device
+    log_probs = torch.log(probs + 1e-8)
+    ce = -(soft_targets * log_probs).sum(dim=-1)  # [B]
+    if gamma > 0:
+        focal_w = (1.0 - probs).pow(gamma)        # [B, K]
+        ce = ce * (soft_targets * focal_w).sum(dim=-1)
+    if class_weights is not None:
+        sample_w = (soft_targets * class_weights.to(device)).sum(dim=-1)
+        ce = ce * sample_w
+    return ce.mean()

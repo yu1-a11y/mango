@@ -11,7 +11,7 @@ OrdinalRegressionHead   – 有序回归头（降维版，渐进式降维保留�
 """
 
 import math
-from typing import Dict
+from typing import Dict, Optional
 
 import torch
 import torch.nn as nn
@@ -93,6 +93,8 @@ class OrdinalRegressionHead(nn.Module):
         temperature: float = 1.0,
         learnable_latent_affine: bool = True,
         learnable_temperature: bool = True,
+        target_cond_dim: int = 0,
+        n_targets: int = 0,
     ):
         super().__init__()
         self.input_dim = input_dim
@@ -173,6 +175,23 @@ class OrdinalRegressionHead(nn.Module):
             torch.tensor(initial_deltas, dtype=torch.float32)
         )
 
+        # ---- 靶点条件化阈值偏移（可选，消融项 (2)）----
+        # 每个靶点学习一组阈值偏移 delta_t ∈ R^{K-1}，加在共享 base 阈值上:
+        #   θ_k(target) = θ_k^base + tanh(scale) * delta_t[k]
+        # 零初始化 + 零 scale gate → warmstart 时行为与旧模型完全一致。
+        self.target_cond_dim = int(target_cond_dim or 0)
+        if self.target_cond_dim > 0 and int(n_targets or 0) > 0:
+            self.target_embedding = nn.Embedding(int(n_targets) + 1, self.target_cond_dim)
+            self.threshold_target_proj = nn.Linear(
+                self.target_cond_dim, self.num_thresholds, bias=False
+            )
+            nn.init.zeros_(self.threshold_target_proj.weight)
+            self.threshold_target_scale = nn.Parameter(torch.tensor(0.0))
+        else:
+            self.target_embedding = None
+            self.threshold_target_proj = None
+            self.threshold_target_scale = None
+
         self._init_weights()
 
         param_count = sum(p.numel() for p in self.parameters())
@@ -229,10 +248,15 @@ class OrdinalRegressionHead(nn.Module):
         intervals[self.num_classes - 1] = (float("-inf"), float(thresholds[-1]))
         return intervals
 
-    def forward(self, x: torch.Tensor) -> Dict[str, torch.Tensor]:
+    def forward(
+        self,
+        x: torch.Tensor,
+        target_idx: Optional[torch.Tensor] = None,
+    ) -> Dict[str, torch.Tensor]:
         """
         Args:
             x: [B, input_dim]
+            target_idx: [B] 可选，启用靶点条件化阈值时传入（0 = 未知靶点）
         Returns:
             dict: latent, cumprobs, probs, pred_class, thresholds, latent_raw
         """
@@ -250,12 +274,21 @@ class OrdinalRegressionHead(nn.Module):
         latent_raw = self.latent_output(h).squeeze(-1)  # [B]
         latent = latent_raw * torch.abs(self.latent_scale) + self.latent_bias
 
-        thresholds = self.get_ordered_thresholds().to(device)
+        thresholds = self.get_ordered_thresholds().to(device)  # [K-1]
+        if (
+            target_idx is not None
+            and self.target_embedding is not None
+            and self.threshold_target_proj is not None
+        ):
+            t_emb = self.target_embedding(target_idx)                     # [B, D]
+            delta = self.threshold_target_proj(t_emb)                     # [B, K-1]
+            scale = torch.tanh(self.threshold_target_scale)
+            thresholds = thresholds.unsqueeze(0) + scale * delta          # [B, K-1]
         T = self.temperature
 
         cumprobs = torch.sigmoid(
-            (latent.unsqueeze(1) - thresholds.unsqueeze(0)) / T
-        )  # [B, K-1]
+            (latent.unsqueeze(1) - thresholds) / T
+        )  # [B, K-1]（thresholds 为 [K-1] 或 [B, K-1]，均可广播）
 
         probs = torch.zeros(B, self.num_classes, device=device)
         probs[:, 0] = cumprobs[:, 0]
